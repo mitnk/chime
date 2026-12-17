@@ -5,3 +5,9 @@
 See [https://github.com/tyrchen/chime](https://github.com/tyrchen/chime)
 
 This is a fork to support [五笔输入法](https://github.com/mitnk/chime/blob/wubi/docs/wubi.md).
+
+## Install
+
+```
+$ make install-macos-dev
+```
