@@ -1354,16 +1354,35 @@ public final class ChimeEngineBridge {
         return hadMarked
     }
 
-    public func commitComposition(controllerKey: ObjectIdentifier) {
+    /// Commits any pending literal composition (e.g. `ssh`) into `client` before the system
+    /// switches input methods (`commitComposition` / `deactivateServer`), then clears composition.
+    /// When idle, preserves post-commit ghost suggestions.
+    @discardableResult
+    public func commitComposition(
+        controllerKey: ObjectIdentifier,
+        client: AnyObject? = nil
+    ) -> ChimeResponse {
         setInInlineEnglishWord(controllerKey: controllerKey, value: false)
-        guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return }
+        guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else {
+            return .unhandled
+        }
         let rawPtr = chime_commit_composition(handle, slot.sessionId)
         let resp = decodeAndFree(rawPtr)
+        if !resp.committed_text.isEmpty {
+            if let target = (client as? IMKTextInput) ?? (slot.lastClientObject as? IMKTextInput) {
+                target.insertText(
+                    resp.committed_text,
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+            }
+            setHadMarkedPreedit(for: controllerKey, value: false)
+        }
         if resp.candidates.isEmpty && resp.ghost_text.isEmpty {
             CandidatePanel.shared.hide()
         } else {
             CandidatePanel.shared.update(response: resp, caretRect: slot.lastCaretRect)
         }
+        return resp
     }
 
     public func syncSurroundingContext(

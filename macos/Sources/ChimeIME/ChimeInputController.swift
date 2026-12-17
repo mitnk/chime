@@ -32,7 +32,14 @@ public final class ChimeInputController: IMKInputController {
 
     override public func deactivateServer(_ sender: Any!) {
         let key = ObjectIdentifier(self)
+        nonisolated(unsafe) let unsafeClientObj = sender as AnyObject?
         MainActor.assumeIsolated {
+            // If TSM did not call `commitComposition` first (e.g. Ctrl+Space switching to
+            // another input method), commit the literal typed buffer before tearing down.
+            _ = ChimeEngineBridge.shared.commitComposition(
+                controllerKey: key,
+                client: unsafeClientObj
+            )
             ChimeEngineBridge.shared.deactivate(controllerKey: key)
         }
         super.deactivateServer(sender)
@@ -437,8 +444,12 @@ public final class ChimeInputController: IMKInputController {
 
     override public func commitComposition(_ sender: Any!) {
         let key = ObjectIdentifier(self)
+        nonisolated(unsafe) let unsafeClientObj = sender as AnyObject?
         MainActor.assumeIsolated {
-            ChimeEngineBridge.shared.commitComposition(controllerKey: key)
+            _ = ChimeEngineBridge.shared.commitComposition(
+                controllerKey: key,
+                client: unsafeClientObj
+            )
         }
     }
 

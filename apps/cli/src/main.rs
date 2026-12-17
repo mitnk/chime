@@ -22,10 +22,10 @@ use chime_core::{
 use chime_decoder::{Candidate, DecodeContext, LatticeDecoder, NeuralReranker};
 use chime_lexicon::{
     CompiledDict, CompiledDictBuilder, Lexicon, build_comprehensive_lexicon, parse_bdict_bytes,
-    parse_rime_dict_yaml, parse_scel_bytes, parse_tsv_dict,
+    parse_rime_dict_yaml, parse_scel_bytes, parse_tsv_dict, parse_wubi_rime_yaml,
 };
 use chime_neural::{AsyncRerankHandle, LoraMountSpec, LoraRouting, TinyModelBuilder};
-use chime_phonetics::ShuangpinScheme;
+use chime_phonetics::{InputScheme, ShuangpinScheme};
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
@@ -45,15 +45,21 @@ enum SchemeArg {
     Xiaohe,
     Ziranma,
     Microsoft,
+    /// Pure Wubi 86 shape input.
+    Wubi86,
+    /// Wubi 86 primary with a Full-Pinyin fallback track.
+    WubiPinyin,
 }
 
-impl From<SchemeArg> for ShuangpinScheme {
+impl From<SchemeArg> for InputScheme {
     fn from(val: SchemeArg) -> Self {
         match val {
             SchemeArg::Full => Self::Full,
             SchemeArg::Xiaohe => Self::Xiaohe,
             SchemeArg::Ziranma => Self::Ziranma,
             SchemeArg::Microsoft => Self::Microsoft,
+            SchemeArg::Wubi86 => Self::Wubi86,
+            SchemeArg::WubiPinyin => Self::WubiPinyin,
         }
     }
 }
@@ -93,6 +99,9 @@ enum Commands {
         /// Optional compiled `.imedict` path to mount.
         #[arg(long)]
         dict: Option<PathBuf>,
+        /// Optional Wubi `.imedict` to mount alongside `--dict` (for `--scheme wubi86`).
+        #[arg(long)]
+        wubi_dict: Option<PathBuf>,
         /// Optional `.imepack` cartridge directories to mount (`.imedict` + `lora.safetensors`).
         #[arg(long)]
         pack: Vec<PathBuf>,
@@ -118,6 +127,9 @@ enum Commands {
         /// Beam width for Route A neural beam search.
         #[arg(long, default_value_t = 8)]
         beam_width: usize,
+        /// Wubi schemes: disable the hard top-slot pin for exact code-table hits (A/B check).
+        #[arg(long, default_value_t = false)]
+        no_wubi_pin: bool,
     },
     /// Build the comprehensive permissive base `.imedict` binary lexicon.
     DictBuildBase {
@@ -137,6 +149,9 @@ enum Commands {
         /// Optional multi-corpus distilled lexicon TSV (`surface\tpinyin\tlog_prob`).
         #[arg(long)]
         extra_tsv: Option<PathBuf>,
+        /// Optional Rime Wubi `dict.yaml` (`text\tcode\tweight`) merged into the same `.imedict`.
+        #[arg(long)]
+        wubi_table: Option<PathBuf>,
         /// Optional `Tab` continuations TSV (`trigger\tnext_clause`).
         #[arg(long)]
         continuations: Option<PathBuf>,
@@ -241,6 +256,9 @@ enum Commands {
         /// Optional compiled `core.imedict` to mount.
         #[arg(long)]
         dict: Option<PathBuf>,
+        /// Optional Wubi `.imedict` to mount alongside `--dict` (for `wubi86` benchmark rows).
+        #[arg(long)]
+        wubi_dict: Option<PathBuf>,
         /// Optional `.imepack` cartridge directories to mount.
         #[arg(long)]
         pack: Vec<PathBuf>,
@@ -511,6 +529,7 @@ fn main() -> Result<()> {
             context,
             app,
             dict,
+            wubi_dict,
             pack,
             neural,
             tier2,
@@ -519,6 +538,7 @@ fn main() -> Result<()> {
             route_a,
             native_metal: _native_metal,
             beam_width,
+            no_wubi_pin,
         } => {
             let mut lex = if dict.is_some() {
                 Lexicon::with_core_grammar()
@@ -528,8 +548,16 @@ fn main() -> Result<()> {
             if let Some(d_path) = dict {
                 lex.mount_compiled_mmap(&d_path)?;
             }
+            if let Some(w_path) = wubi_dict {
+                lex.mount_compiled_mmap(&w_path)?;
+            }
             let lora_specs = mount_cli_packs(&pack, &mut lex)?;
+            let input_scheme: InputScheme = scheme.into();
             if route_a {
+                anyhow::ensure!(
+                    !input_scheme.is_wubi(),
+                    "--route-a constrains Pinyin syllable masks and cannot decode Wubi codes"
+                );
                 let np = neural
                     .as_deref()
                     .context("--route-a requires --neural <model_dir>")?;
@@ -545,9 +573,9 @@ fn main() -> Result<()> {
                         },
                     )?;
                 }
-                let sch: ShuangpinScheme = scheme.into();
+                let sch = input_scheme.pinyin_or_full();
                 let is_single_syl_ctx = !context.trim().is_empty()
-                    && sch == ShuangpinScheme::Full
+                    && input_scheme.pinyin() == Some(ShuangpinScheme::Full)
                     && !input.contains('\'')
                     && chime_phonetics::is_valid_syllable(&input.to_ascii_lowercase());
                 let mode = if is_single_syl_ctx {
@@ -595,13 +623,14 @@ fn main() -> Result<()> {
                 let ctx = DecodeContext {
                     left_context: &context,
                     app_bundle_id: &app,
-                    scheme: scheme.into(),
+                    scheme: input_scheme,
                     fuzzy: chime_phonetics::FuzzyConfig::default(),
                     pangu_spacing: true,
                     uppercase_triggers_english: true,
                     english_auto_correct: true,
                     now_epoch_secs: 1_000,
                     touch_hints: &[],
+                    wubi_pin: !no_wubi_pin,
                 };
                 let t0 = Instant::now();
                 let cands = decoder.decode(&input, &lex, &user_store, &ctx);
@@ -627,6 +656,7 @@ fn main() -> Result<()> {
             english_words,
             ngrams,
             extra_tsv,
+            wubi_table,
             continuations,
             min_freq,
         } => {
@@ -659,6 +689,18 @@ fn main() -> Result<()> {
                         _ => {}
                     }
                 }
+            }
+            if let Some(w_path) = wubi_table {
+                let w_text = fs::read_to_string(&w_path)
+                    .with_context(|| format!("failed to read {}", w_path.display()))?;
+                let stats = parse_wubi_rime_yaml(&w_text, &mut lex);
+                writeln!(
+                    stdout,
+                    "Imported wubi table {}: {} entries ({} skipped)",
+                    w_path.display(),
+                    stats.imported_entries,
+                    stats.skipped_rows
+                )?;
             }
             if let Some(cont_path) = continuations
                 && cont_path.exists()
@@ -1118,6 +1160,7 @@ fn main() -> Result<()> {
         Commands::Bench {
             tsv,
             dict,
+            wubi_dict,
             pack,
             neural,
             tier2,
@@ -1266,6 +1309,7 @@ fn main() -> Result<()> {
                     &mut stdout,
                     tsv_path,
                     dict.as_deref(),
+                    wubi_dict.as_deref(),
                     &pack,
                     neural.as_deref(),
                     tier2_opt,
@@ -1287,6 +1331,29 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Whether `text` is a Rime *Wubi* table (`wubi86.dict.yaml`) rather than a Pinyin one.
+///
+/// Decided by the file name or the YAML header's `name:` field. A `columns: [text, code, …]`
+/// header is not a signal: Rime Pinyin tables declare the very same columns.
+fn is_rime_wubi_table(path: &Path, text: &str) -> bool {
+    if path
+        .file_name()
+        .is_some_and(|f| f.to_string_lossy().to_ascii_lowercase().contains("wubi"))
+    {
+        return true;
+    }
+    text.lines()
+        .map(str::trim)
+        .take_while(|line| *line != "...")
+        .filter_map(|line| line.strip_prefix("name:"))
+        .any(|name| {
+            name.trim()
+                .trim_matches('"')
+                .to_ascii_lowercase()
+                .starts_with("wubi")
+        })
+}
+
 fn load_third_party_to_lexicon(path: &Path) -> Result<Lexicon> {
     let mut lex = Lexicon::new();
     let ext = path
@@ -1300,7 +1367,10 @@ fn load_third_party_to_lexicon(path: &Path) -> Result<Lexicon> {
         parse_bdict_bytes(&fs::read(path)?, &mut lex)?;
     } else {
         let text = fs::read_to_string(path)?;
-        if path.to_string_lossy().ends_with(".dict.yaml") {
+        let name = path.to_string_lossy().to_ascii_lowercase();
+        if is_rime_wubi_table(path, &text) {
+            let _ = parse_wubi_rime_yaml(&text, &mut lex);
+        } else if name.ends_with(".dict.yaml") {
             let _ = parse_rime_dict_yaml(&text, &mut lex);
         } else {
             let _ = parse_tsv_dict(&text, &mut lex);
@@ -1354,7 +1424,7 @@ fn run_golden_eval(
 ) -> Result<()> {
     struct Case {
         category: &'static str,
-        scheme: ShuangpinScheme,
+        scheme: InputScheme,
         left_ctx: &'static str,
         app: &'static str,
         keys: &'static str,
@@ -1364,7 +1434,7 @@ fn run_golden_eval(
     let cases = [
         Case {
             category: "pure-pinyin",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "bendiyuyanmoxing",
@@ -1372,7 +1442,7 @@ fn run_golden_eval(
         },
         Case {
             category: "long-sentence",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "jintianwomenshiyongbenmoxing",
@@ -1380,7 +1450,7 @@ fn run_golden_eval(
         },
         Case {
             category: "super-abbr",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "wsm",
@@ -1388,7 +1458,7 @@ fn run_golden_eval(
         },
         Case {
             category: "super-abbr-4",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "rgzn",
@@ -1396,7 +1466,7 @@ fn run_golden_eval(
         },
         Case {
             category: "fuzzy-z-zh",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.tencent.xinWeChat",
             keys: "zidao",
@@ -1404,7 +1474,7 @@ fn run_golden_eval(
         },
         Case {
             category: "fuzzy-an-ang",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.tencent.xinWeChat",
             keys: "feican",
@@ -1412,7 +1482,7 @@ fn run_golden_eval(
         },
         Case {
             category: "polyphone-hang",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "yinhang",
@@ -1420,7 +1490,7 @@ fn run_golden_eval(
         },
         Case {
             category: "polyphone-zhang",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "zhangda",
@@ -1428,7 +1498,7 @@ fn run_golden_eval(
         },
         Case {
             category: "polyphone-chong",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "chonggou",
@@ -1436,7 +1506,7 @@ fn run_golden_eval(
         },
         Case {
             category: "context-homophone",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "端侧模型",
             app: "md.obsidian",
             keys: "lianghua",
@@ -1444,7 +1514,7 @@ fn run_golden_eval(
         },
         Case {
             category: "typo-swap",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "shaungpinshurufa",
@@ -1452,7 +1522,7 @@ fn run_golden_eval(
         },
         Case {
             category: "typo-neighbor",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.tencent.xinWeChat",
             keys: "nohaoshijie",
@@ -1460,7 +1530,7 @@ fn run_golden_eval(
         },
         Case {
             category: "code-switch-prose",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "woshiyongmacoshegithub",
@@ -1468,7 +1538,7 @@ fn run_golden_eval(
         },
         Case {
             category: "code-switch-pr",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.mitchellh.ghostty",
             keys: "bangworeviewzhegepr",
@@ -1476,7 +1546,7 @@ fn run_golden_eval(
         },
         Case {
             category: "proper-case-ai",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.mitchellh.ghostty",
             keys: "tiaozhengchatgptyinggai",
@@ -1484,7 +1554,7 @@ fn run_golden_eval(
         },
         Case {
             category: "fuzzy-yinwen",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "使用",
             app: "md.obsidian",
             keys: "yinwen",
@@ -1492,7 +1562,7 @@ fn run_golden_eval(
         },
         Case {
             category: "polyphone-sihu",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "sihu",
@@ -1500,7 +1570,7 @@ fn run_golden_eval(
         },
         Case {
             category: "code-switch-camel",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.microsoft.VSCode",
             keys: "useEffect",
@@ -1508,7 +1578,7 @@ fn run_golden_eval(
         },
         Case {
             category: "eng-completion",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.microsoft.VSCode",
             keys: "kubern",
@@ -1516,7 +1586,7 @@ fn run_golden_eval(
         },
         Case {
             category: "xiaohe-shuangpin",
-            scheme: ShuangpinScheme::Xiaohe,
+            scheme: InputScheme::Xiaohe,
             left_ctx: "",
             app: "md.obsidian",
             keys: "ulpb",
@@ -1524,7 +1594,7 @@ fn run_golden_eval(
         },
         Case {
             category: "ziranma-shuangpin",
-            scheme: ShuangpinScheme::Ziranma,
+            scheme: InputScheme::Ziranma,
             left_ctx: "",
             app: "md.obsidian",
             keys: "udpn",
@@ -1532,7 +1602,7 @@ fn run_golden_eval(
         },
         Case {
             category: "semantic-quanli-1",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "依法保障",
             app: "md.obsidian",
             keys: "quanli",
@@ -1540,7 +1610,7 @@ fn run_golden_eval(
         },
         Case {
             category: "semantic-quanli-2",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "严禁滥用",
             app: "md.obsidian",
             keys: "quanli",
@@ -1548,7 +1618,7 @@ fn run_golden_eval(
         },
         Case {
             category: "semantic-fanying",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "群众向上级如实地",
             app: "md.obsidian",
             keys: "fanying",
@@ -1556,7 +1626,7 @@ fn run_golden_eval(
         },
         Case {
             category: "legal-syl-typo-lr",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "shulufa",
@@ -1564,7 +1634,7 @@ fn run_golden_eval(
         },
         Case {
             category: "legal-syl-typo-gf",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "shuruga",
@@ -1572,7 +1642,7 @@ fn run_golden_eval(
         },
         Case {
             category: "geminate-elision-nn",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "chunuanhuakai",
@@ -1580,7 +1650,7 @@ fn run_golden_eval(
         },
         Case {
             category: "geminate-elision-gg",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "无边落木萧萧下，",
             app: "md.obsidian",
             keys: "bujinchangjiangungunlai",
@@ -1588,7 +1658,7 @@ fn run_golden_eval(
         },
         Case {
             category: "tongue-twister",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.mitchellh.ghostty",
             keys: "babaibiaobingbenbeipo",
@@ -1596,7 +1666,7 @@ fn run_golden_eval(
         },
         Case {
             category: "proverb-6syl",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "月有悲欢离合，",
             app: "com.mitchellh.ghostty",
             keys: "renyoudanxihuofu",
@@ -1604,7 +1674,7 @@ fn run_golden_eval(
         },
         Case {
             category: "particle-phrase",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "我在",
             app: "com.mitchellh.ghostty",
             keys: "shiyongdeguochengzhong",
@@ -1612,7 +1682,7 @@ fn run_golden_eval(
         },
         Case {
             category: "colloquial-kaopu",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "感觉第一候选字有时候不那么",
             app: "com.mitchellh.ghostty",
             keys: "kaopu",
@@ -1620,7 +1690,7 @@ fn run_golden_eval(
         },
         Case {
             category: "hiatus-jietu",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.mitchellh.ghostty",
             keys: "wojielejigetu",
@@ -1628,7 +1698,7 @@ fn run_golden_eval(
         },
         Case {
             category: "context-zui-heshi",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "打字的过程中要维护一个上下文窗口，这样才能推荐出来最",
             app: "com.mitchellh.ghostty",
             keys: "heshi",
@@ -1636,7 +1706,7 @@ fn run_golden_eval(
         },
         Case {
             category: "single-syl-gen",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.mitchellh.ghostty",
             keys: "gen",
@@ -1644,7 +1714,7 @@ fn run_golden_eval(
         },
         Case {
             category: "spoken-duoda",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "究竟有",
             app: "com.mitchellh.ghostty",
             keys: "duoda",
@@ -1652,7 +1722,7 @@ fn run_golden_eval(
         },
         Case {
             category: "typo-fuzzy-mohuyin",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.mitchellh.ghostty",
             keys: "mohuyign",
@@ -1660,7 +1730,7 @@ fn run_golden_eval(
         },
         Case {
             category: "poetry-shuidiao",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "mingyuejishiyou",
@@ -1668,7 +1738,7 @@ fn run_golden_eval(
         },
         Case {
             category: "ci-merged-typo",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.mitchellh.ghostty",
             keys: "nianquuqqianliyanbo",
@@ -1676,7 +1746,7 @@ fn run_golden_eval(
         },
         Case {
             category: "poetry-next-verse",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "君不见黄河之水天上来，奔流到海不复回。",
             app: "com.mitchellh.ghostty",
             keys: "junbujian",
@@ -1684,7 +1754,7 @@ fn run_golden_eval(
         },
         Case {
             category: "syntax-copula-bing",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "woshiyigebing",
@@ -1692,7 +1762,7 @@ fn run_golden_eval(
         },
         Case {
             category: "syntax-bingren",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "woshiyigebingren",
@@ -1700,7 +1770,7 @@ fn run_golden_eval(
         },
         Case {
             category: "syntax-programmer",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.mitchellh.ghostty",
             keys: "woshiyigechengxuyuan",
@@ -1708,7 +1778,7 @@ fn run_golden_eval(
         },
         Case {
             category: "spoken-nishishui",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.tencent.xinWeChat",
             keys: "nishishui",
@@ -1716,7 +1786,7 @@ fn run_golden_eval(
         },
         Case {
             category: "pronoun-default-ta",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "md.obsidian",
             keys: "tashiyigehaoren",
@@ -1724,7 +1794,7 @@ fn run_golden_eval(
         },
         Case {
             category: "pronoun-fem-ta",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "我妹妹很温柔，",
             app: "md.obsidian",
             keys: "tashiyigehaoren",
@@ -1732,7 +1802,7 @@ fn run_golden_eval(
         },
         Case {
             category: "exact-over-fuzzy",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.tencent.xinWeChat",
             keys: "woxiangchifan",
@@ -1740,7 +1810,7 @@ fn run_golden_eval(
         },
         Case {
             category: "closure-modal-ba",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.tencent.xinWeChat",
             keys: "womenyiqiquba",
@@ -1748,7 +1818,7 @@ fn run_golden_eval(
         },
         Case {
             category: "semantic-chi-bing",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.tencent.xinWeChat",
             keys: "chilelianggebing",
@@ -1756,7 +1826,7 @@ fn run_golden_eval(
         },
         Case {
             category: "semantic-mai-bing",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.tencent.xinWeChat",
             keys: "maileyigebing",
@@ -1764,7 +1834,7 @@ fn run_golden_eval(
         },
         Case {
             category: "semantic-gei-bing",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.tencent.xinWeChat",
             keys: "geiwoyigebing",
@@ -1772,7 +1842,7 @@ fn run_golden_eval(
         },
         Case {
             category: "spoken-kaixin",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             left_ctx: "",
             app: "com.tencent.xinWeChat",
             keys: "jintianzhenkaixin",
@@ -1830,6 +1900,7 @@ fn run_golden_eval(
             english_auto_correct: true,
             now_epoch_secs: 1_000,
             touch_hints: &[],
+            wubi_pin: true,
         };
         let t0 = Instant::now();
         let got_owned: String = if use_route_a
@@ -1875,14 +1946,14 @@ fn run_golden_eval(
                     }
                 }
                 let is_single_syl_ctx = !c.left_ctx.trim().is_empty()
-                    && c.scheme == ShuangpinScheme::Full
+                    && c.scheme.pinyin() == Some(ShuangpinScheme::Full)
                     && !c.keys.contains('\'')
                     && chime_phonetics::is_valid_syllable(&c.keys.to_ascii_lowercase());
                 let req = chime_neural::RouteADecodeRequest {
                     app_bundle_id: c.app.to_string(),
                     left_context: c.left_ctx.to_string(),
                     raw_input: c.keys.to_string(),
-                    scheme: c.scheme,
+                    scheme: c.scheme.pinyin_or_full(),
                     fuzzy: chime_phonetics::FuzzyConfig::default(),
                     pangu_spacing: true,
                     scoring_mode: if is_single_syl_ctx {
@@ -2254,6 +2325,7 @@ fn run_large_bench(
     out: &mut impl Write,
     tsv_path: &Path,
     dict_path: Option<&Path>,
+    wubi_dict_path: Option<&Path>,
     pack_dirs: &[PathBuf],
     neural_path: Option<&Path>,
     tier2_spec: Option<(&Path, chime_neural::Tier2Config)>,
@@ -2279,6 +2351,9 @@ fn run_large_bench(
     } else {
         build_comprehensive_lexicon("", None, 25)
     };
+    if let Some(wp) = wubi_dict_path {
+        base_lex.mount_compiled_mmap(wp)?;
+    }
     let lora_specs = mount_cli_packs(pack_dirs, &mut base_lex)?;
 
     let mut route_a_slm = if route_a {
@@ -2369,12 +2444,8 @@ fn run_large_bench(
             line_no + 1
         );
         let category = cols[0].trim();
-        let scheme = match cols[1].trim() {
-            "xiaohe" => ShuangpinScheme::Xiaohe,
-            "ziranma" => ShuangpinScheme::Ziranma,
-            "microsoft" => ShuangpinScheme::Microsoft,
-            _ => ShuangpinScheme::Full,
-        };
+        // Unknown names keep the historical fallback to Full Pinyin.
+        let scheme: InputScheme = cols[1].trim().parse().unwrap_or_default();
         let app = cols[2].trim();
         let left_ctx = cols[3].trim();
         let keys = cols[4].trim();
@@ -2391,9 +2462,12 @@ fn run_large_bench(
         let mut attr_route_a_rank: Option<usize> = None;
         let mut attr_tier2_esc = false;
         let mut attr_tier2_rank: Option<usize> = None;
-        let eval_owned: Vec<String> = if let Some(slm) = route_a_slm.as_mut() {
+        // Route A constrains decoding with Pinyin syllable masks: Wubi rows use Stage-1, exactly
+        // like `ChimeEngine` (which never dispatches Route A for shape input).
+        let route_a_for_row = route_a_slm.as_mut().filter(|_| !scheme.is_wubi());
+        let eval_owned: Vec<String> = if let Some(slm) = route_a_for_row {
             let fuzzy_cfg = row_fuzzy;
-            if incremental && scheme == ShuangpinScheme::Full && keys.len() >= 2 {
+            if incremental && scheme.pinyin() == Some(ShuangpinScheme::Full) && keys.len() >= 2 {
                 // Simulate realistic keystroke-by-keystroke typing matching live `ChimeEngine`:
                 // mid-syllable trailing consonants after a valid prefix stay on the <0.3 ms
                 // Stage-1 fast path without clobbering `RouteABeamCache`, while syllable-completing
@@ -2430,6 +2504,7 @@ fn run_large_bench(
                             english_auto_correct: true,
                             now_epoch_secs: 1_000,
                             touch_hints: &[],
+                            wubi_pin: true,
                         };
                         let _ = decoder.decode(prefix_keys, &base_lex, &user_store, &stage1_ctx);
                     } else {
@@ -2442,7 +2517,7 @@ fn run_large_bench(
                             left_ctx,
                             app,
                             prefix_keys,
-                            scheme,
+                            scheme.pinyin_or_full(),
                             fuzzy_cfg,
                             true,
                             chime_neural::ScoringMode::OpenContextual,
@@ -2456,7 +2531,7 @@ fn run_large_bench(
             }
             let final_t0 = Instant::now();
             let is_single_syl_ctx = !left_ctx.trim().is_empty()
-                && scheme == ShuangpinScheme::Full
+                && scheme.pinyin() == Some(ShuangpinScheme::Full)
                 && !keys.contains('\'')
                 && chime_phonetics::is_valid_syllable(&keys.to_ascii_lowercase());
             let mode = if is_single_syl_ctx {
@@ -2474,6 +2549,7 @@ fn run_large_bench(
                 english_auto_correct: true,
                 now_epoch_secs: 1_000,
                 touch_hints: &[],
+                wubi_pin: true,
             };
             let mut extra_items: Vec<(String, f32, bool)> = Vec::new();
             let lex_cands_for_attr =
@@ -2487,9 +2563,9 @@ fn run_large_bench(
                         attr_stage1_rank = s1_full
                             .iter()
                             .position(|c| expected_alts.contains(&c.text.as_str()));
-                        attr_in_lattice = expected_alts
-                            .iter()
-                            .any(|e| slm.is_target_in_lattice(keys, e, scheme, fuzzy_cfg));
+                        attr_in_lattice = expected_alts.iter().any(|e| {
+                            slm.is_target_in_lattice(keys, e, scheme.pinyin_or_full(), fuzzy_cfg)
+                        });
                     }
                     lc_all
                 } else {
@@ -2535,7 +2611,7 @@ fn run_large_bench(
                 left_ctx,
                 app,
                 keys,
-                scheme,
+                scheme.pinyin_or_full(),
                 fuzzy_cfg,
                 true,
                 mode,
@@ -2548,7 +2624,8 @@ fn run_large_bench(
                     .iter()
                     .position(|c| expected_alts.contains(&c.text.as_str()));
             }
-            let t2_applied = slm.rerank_with_tier2(left_ctx, keys, scheme, mode, &mut ncands);
+            let t2_applied =
+                slm.rerank_with_tier2(left_ctx, keys, scheme.pinyin_or_full(), mode, &mut ncands);
             if attribution_out.is_some() {
                 attr_tier2_esc = t2_applied;
                 attr_tier2_rank = if t2_applied {
@@ -2559,7 +2636,7 @@ fn run_large_bench(
                     None
                 };
             }
-            if incremental && scheme == ShuangpinScheme::Full {
+            if incremental && scheme.pinyin() == Some(ShuangpinScheme::Full) {
                 let kus = u64::try_from(final_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 keystroke_latencies.push(kus);
             }
@@ -2619,6 +2696,7 @@ fn run_large_bench(
                 english_auto_correct: true,
                 now_epoch_secs: 1_000,
                 touch_hints: &[],
+                wubi_pin: true,
             };
             let cands = decoder.decode(keys, &base_lex, &user_store, &ctx);
             let full_cands: Vec<&Candidate> = cands
@@ -2868,4 +2946,31 @@ fn run_large_bench(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rime_wubi_table_detection_ignores_shared_column_headers() {
+        let pinyin = "---\nname: my_pinyin\ncolumns:\n  - text\n  - code\n  - \
+                      weight\n...\n你好\tni hao\t1\n";
+        let wubi = "---\nname: \"wubi86\"\ncolumns:\n  - text\n  - code\n...\n是\tj\t1\n";
+        assert!(!is_rime_wubi_table(
+            Path::new("my_pinyin.dict.yaml"),
+            pinyin
+        ));
+        assert!(!is_rime_wubi_table(
+            Path::new("/src/wubi/my_pinyin.dict.yaml"),
+            pinyin
+        ));
+        assert!(is_rime_wubi_table(Path::new("table.dict.yaml"), wubi));
+        assert!(is_rime_wubi_table(Path::new("Wubi86.dict.yaml"), pinyin));
+        // `name:` lines after the header separator are data, not metadata.
+        assert!(!is_rime_wubi_table(
+            Path::new("x.dict.yaml"),
+            "---\n...\nname: wubi\tx\t1\n"
+        ));
+    }
 }

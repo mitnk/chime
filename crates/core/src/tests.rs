@@ -793,19 +793,35 @@ fn test_voice_closed_loop_entities_diff_and_phonetic_repair() {
     assert!(!is_high_information_entity(&engine.lexicon, "你看看"));
     assert!(!is_high_information_entity(&engine.lexicon, "是不是"));
     for _ in 0..15 {
-        engine
-            .user_store
-            .record_commit("nikankan", "你看看", "", 1_700_000_030);
-        engine
-            .user_store
-            .record_commit("shibushi", "是不是", "", 1_700_000_030);
+        engine.user_store.record_commit(
+            HabitFamily::Pinyin,
+            "nikankan",
+            "你看看",
+            "",
+            1_700_000_030,
+        );
+        engine.user_store.record_commit(
+            HabitFamily::Pinyin,
+            "shibushi",
+            "是不是",
+            "",
+            1_700_000_030,
+        );
     }
-    engine
-        .user_store
-        .record_commit("shoujinti", "瘦金体", "", 1_690_000_000);
-    engine
-        .user_store
-        .record_commit("shoujingti", "瘦金体", "", 1_690_000_000);
+    engine.user_store.record_commit(
+        HabitFamily::Pinyin,
+        "shoujinti",
+        "瘦金体",
+        "",
+        1_690_000_000,
+    );
+    engine.user_store.record_commit(
+        HabitFamily::Pinyin,
+        "shoujingti",
+        "瘦金体",
+        "",
+        1_690_000_000,
+    );
     let far_future_prompt = engine.voice_bias_prompt(sid, 1_710_000_000);
     assert!(
         far_future_prompt.contains("memory:") && far_future_prompt.contains("瘦金体"),
@@ -878,21 +894,31 @@ fn test_voice_closed_loop_entities_diff_and_phonetic_repair() {
     // L2 Scene Memory isolation: Chrome `文体` preference must not overtake Ghostty's 20x
     // `问题`.
     for _ in 0..20 {
-        engine
-            .user_store
-            .record_commit("wenti", "问题", "com.mitchellh.ghostty", 1_710_000_018);
+        engine.user_store.record_commit(
+            HabitFamily::Pinyin,
+            "wenti",
+            "问题",
+            "com.mitchellh.ghostty",
+            1_710_000_018,
+        );
     }
     engine
         .user_store
-        .record_negative_feedback("wenti", "问题", "文体");
-    let ghostty_wenti =
-        engine
-            .user_store
-            .score_boost("wenti", "问题", "com.mitchellh.ghostty", 1_710_000_019);
-    let ghostty_wenti_alt =
-        engine
-            .user_store
-            .score_boost("wenti", "文体", "com.mitchellh.ghostty", 1_710_000_019);
+        .record_negative_feedback(HabitFamily::Pinyin, "wenti", "问题", "文体");
+    let ghostty_wenti = engine.user_store.score_boost(
+        HabitFamily::Pinyin,
+        "wenti",
+        "问题",
+        "com.mitchellh.ghostty",
+        1_710_000_019,
+    );
+    let ghostty_wenti_alt = engine.user_store.score_boost(
+        HabitFamily::Pinyin,
+        "wenti",
+        "文体",
+        "com.mitchellh.ghostty",
+        1_710_000_019,
+    );
     assert!(
         ghostty_wenti > ghostty_wenti_alt,
         "Ghostty L2 scene affinity for 问题 ({ghostty_wenti}) must beat cross-app override 文体 \
@@ -1248,4 +1274,335 @@ fn candidate_tones_demote_and_edit_preedit_raw_work_cleanly() {
     let demoted = engine.demote_candidate_global(sid, 0, 202);
     assert!(!demoted.toast_override.is_empty());
     assert!(!demoted.candidates.is_empty());
+}
+
+// -----------------------------------------------------------------------------------------
+// Wubi Pin Invariant at the engine layer (docs/design-on-wubi-fixed-position.md §7.3).
+// -----------------------------------------------------------------------------------------
+
+const PIN_ENGINE_YAML: &str = "\
+---
+name: wubi86
+...
+晚\tjq\t30000000
+是\tj\t1632303407
+有情\tdeng\t2000000
+中国\tkhlg\t1220000000
+跨国\tkhlg\t200000000
+哈哈\thaha\t9000000
+呵呵\thaha\t8000000
+";
+
+fn wubi_engine(pin: bool) -> ChimeEngine {
+    let mut engine = ChimeEngine::new(ChimeConfig {
+        scheme: InputScheme::WubiPinyin,
+        wubi_pin_shortcodes: pin,
+        ..ChimeConfig::default()
+    });
+    let lex = engine.lexicon_mut();
+    let _ = chime_lexicon::parse_wubi_rime_yaml(PIN_ENGINE_YAML, lex);
+    for (surface, pinyin, log_prob) in [
+        ("进去", "jin qu", -2.4),
+        ("机器", "ji qi", -2.5),
+        ("等", "deng", -2.0),
+        ("哈哈", "ha ha", -2.2),
+    ] {
+        lex.insert_pinyin_word(surface, pinyin, log_prob, false);
+    }
+    engine
+}
+
+fn type_keys(engine: &mut ChimeEngine, sid: u64, keys: &str) -> EngineResponse {
+    let mut resp = EngineResponse::default();
+    for b in keys.bytes() {
+        resp = engine.process_key(sid, key(b, 0), 1_000);
+    }
+    resp
+}
+
+fn session_pos(engine: &ChimeEngine, sid: u64) -> usize {
+    engine
+        .sessions
+        .iter()
+        .position(|s| s.id == sid)
+        .unwrap_or_else(|| std::process::abort())
+}
+
+fn cand_texts(c: &[Candidate]) -> Vec<&str> {
+    c.iter().map(|c| c.text.as_str()).collect()
+}
+
+#[derive(Debug)]
+struct HostileToPinned;
+impl HostileToPinned {
+    fn score(cands: &[Candidate]) -> Vec<f32> {
+        cands
+            .iter()
+            .map(|c| match c.text.as_str() {
+                "晚" | "有情" | "中国" | "跨国" | "哈哈" | "呵呵" => -20.0,
+                _ => 20.0,
+            })
+            .collect()
+    }
+}
+impl NeuralReranker for HostileToPinned {
+    fn score_batch(&self, _: &str, _: &str, candidates: &[Candidate]) -> Vec<f32> {
+        Self::score(candidates)
+    }
+
+    fn score_open_prefix_batch(&self, _: &str, _: &str, candidates: &[Candidate]) -> Vec<f32> {
+        Self::score(candidates)
+    }
+}
+
+#[test]
+fn test_wubi_pin_survives_hostile_external_reranker() {
+    let hostile: Arc<dyn NeuralReranker> = Arc::new(HostileToPinned);
+    for (pin, want_top) in [(true, true), (false, false)] {
+        let mut engine = wubi_engine(pin);
+        let sid = engine.create_session("com.apple.TextEdit");
+        let pos = session_pos(&engine, sid);
+        engine.sessions[pos].left_context = "我们".to_string();
+        let resp = type_keys(&mut engine, sid, "jq");
+        assert_eq!(resp.candidates[0].text, "晚", "{:?}", resp.candidates);
+        let resp = engine
+            .rescore_session_with_external_reranker(sid, resp.generation_id, &hostile, 1_000)
+            .unwrap_or_else(|| std::process::abort());
+        let top_is_pinned = resp.candidates[0].text == "晚";
+        assert_eq!(
+            top_is_pinned,
+            want_top,
+            "pin={pin}: {:?}",
+            cand_texts(&resp.candidates)
+        );
+    }
+}
+
+#[test]
+fn test_wubi_pin_injects_phrase_and_commits_it_with_space() {
+    let mut engine = wubi_engine(true);
+    let sid = engine.create_session("com.apple.TextEdit");
+    let resp = type_keys(&mut engine, sid, "deng");
+    assert_eq!(resp.candidates[0].text, "有情", "{:?}", resp.candidates);
+    let commit = engine.process_key(sid, key(b' ', 0x31), 1_000);
+    assert_eq!(commit.committed_text, "有情");
+}
+
+#[test]
+fn test_wubi_pin_stays_ahead_of_live_entities_and_emoji() {
+    let mut engine = wubi_engine(true);
+    // An ASCII live entity whose compact key is exactly the Wubi code is `insert(0)`-ed.
+    assert!(engine.promote_live_entity("KHLG"));
+    let sid = engine.create_session("com.tencent.xinWeChat");
+    let resp = type_keys(&mut engine, sid, "khlg");
+    let texts = cand_texts(&resp.candidates);
+    assert_eq!(&texts[..2], ["中国", "跨国"], "{texts:?}");
+    assert!(
+        texts.contains(&"KHLG"),
+        "entity must stay selectable: {texts:?}"
+    );
+
+    // `haha` is an emoji keyword: emoji must land behind the two-entry block, not inside it.
+    let sid = engine.create_session("com.tencent.xinWeChat");
+    let resp = type_keys(&mut engine, sid, "haha");
+    let texts = cand_texts(&resp.candidates);
+    assert_eq!(&texts[..2], ["哈哈", "呵呵"], "{texts:?}");
+    let first_emoji = resp
+        .candidates
+        .iter()
+        .position(|c| c.kind == MatchKind::Emoji);
+    assert!(
+        first_emoji.is_some_and(|i| i >= 2),
+        "emoji expected after the pinned block: {texts:?}"
+    );
+}
+
+#[test]
+fn test_wubi_pin_holds_on_both_anti_jitter_paths() {
+    // Mirrors `poll_async_rerank`: a sealed bar is displayed, an async rerank reorders it
+    // adversarially, the freeze window either replaces (early) or freezes (late), then the
+    // session is sealed again. Both outcomes must keep the pinned prefix.
+    let mut engine = wubi_engine(true);
+    let sid = engine.create_session("com.apple.TextEdit");
+    let resp = type_keys(&mut engine, sid, "khlg");
+    assert_eq!(&cand_texts(&resp.candidates)[..2], ["中国", "跨国"]);
+    let pos = session_pos(&engine, sid);
+    let displayed = engine.sessions[pos].all_candidates.clone();
+    let mut hostile = displayed.clone();
+    hostile.reverse();
+    for elapsed_ms in [0, 10_000] {
+        let sess = &mut engine.sessions[pos];
+        sess.all_candidates = chime_decoder::apply_anti_jitter_freeze_window(
+            &displayed,
+            hostile.clone(),
+            elapsed_ms,
+            60,
+        );
+        sess.seal_wubi_pin();
+        assert_eq!(
+            &cand_texts(&sess.all_candidates)[..2],
+            ["中国", "跨国"],
+            "elapsed={elapsed_ms}"
+        );
+    }
+    // A pin resolved for another buffer is dropped, never applied.
+    let sess = &mut engine.sessions[pos];
+    sess.raw_buffer = "jq".to_string();
+    sess.all_candidates = hostile;
+    sess.seal_wubi_pin();
+    assert!(sess.wubi_pin.is_none());
+    assert_ne!(sess.all_candidates[0].text, "中国");
+}
+
+#[test]
+fn test_wubi_pin_is_off_for_pinyin_schemes() {
+    let mut engine = ChimeEngine::new(ChimeConfig::default());
+    let sid = engine.create_session("com.apple.TextEdit");
+    let _ = type_keys(&mut engine, sid, "jq");
+    let pos = session_pos(&engine, sid);
+    assert!(engine.sessions[pos].wubi_pin.is_none());
+}
+
+// -----------------------------------------------------------------------------------------
+// Stage 2b Wubi learning correctness (adopted from prime5): no keyboard negative feedback,
+// Wubi and Pinyin habits never cross.
+// -----------------------------------------------------------------------------------------
+
+/// `(text, score bits, kind)` of every candidate the session holds (all pages).
+fn all_cands(engine: &ChimeEngine, sid: u64) -> Vec<(String, u32, MatchKind)> {
+    let pos = session_pos(engine, sid);
+    engine.sessions[pos]
+        .all_candidates
+        .iter()
+        .map(|c| (c.text.clone(), c.score.to_bits(), c.kind))
+        .collect()
+}
+
+/// Types `keys` into a fresh session of `app` and returns every candidate, then cancels.
+fn fresh_cands(engine: &mut ChimeEngine, app: &str, keys: &str) -> Vec<(String, u32, MatchKind)> {
+    let sid = engine.create_session(app);
+    let _ = type_keys(engine, sid, keys);
+    let cands = all_cands(engine, sid);
+    engine.destroy_session(sid);
+    cands
+}
+
+fn set_scheme(engine: &mut ChimeEngine, scheme: InputScheme) {
+    let config = ChimeConfig {
+        scheme,
+        ..engine.config().clone()
+    };
+    engine
+        .update_config(config)
+        .unwrap_or_else(|_| std::process::abort());
+}
+
+#[test]
+fn test_picking_non_top1_never_demotes_the_skipped_word() {
+    // Stage 2b: no negative feedback. Picking `#2` over the top-1 learns a habit for the pick
+    // only; the skipped word keeps its exact score and its place among the other candidates.
+    let mut engine = ChimeEngine::new(ChimeConfig {
+        scheme: InputScheme::Full,
+        ..ChimeConfig::default()
+    });
+    for (surface, pinyin, log_prob) in [
+        ("你好", "ni hao", -2.5),
+        ("你号", "ni hao", -3.8),
+        ("拟好", "ni hao", -4.2),
+        ("你", "ni", -2.0),
+        ("好", "hao", -2.1),
+    ] {
+        engine
+            .lexicon_mut()
+            .insert_pinyin_word(surface, pinyin, log_prob, false);
+    }
+    let before = fresh_cands(&mut engine, "test.after", "nihao");
+    assert_eq!(before[0].0, "你好", "{before:?}");
+    let picked = before[1].0.clone();
+
+    let sid = engine.create_session("test.pick");
+    for _ in 0..25 {
+        let typed = type_keys(&mut engine, sid, "nihao");
+        let idx = typed
+            .candidates
+            .iter()
+            .position(|c| c.text == picked)
+            .unwrap_or_else(|| std::process::abort());
+        let resp = engine.select_candidate(sid, idx, 1_000);
+        assert_eq!(resp.committed_text, picked);
+    }
+
+    // The pick may move up (Pinyin learning reorders). 你好 keeps its exact original score and
+    // stays at rank 0, or at rank 1 behind the pick; every other candidate is untouched.
+    let after = fresh_cands(&mut engine, "test.after", "nihao");
+    let skipped = after.iter().position(|c| c.0 == "你好");
+    assert!(matches!(skipped, Some(0 | 1)), "{after:?}");
+    assert_eq!(skipped.map(|i| &after[i]), Some(&before[0]), "{after:?}");
+    let rest = |list: &[(String, u32, MatchKind)]| {
+        list.iter()
+            .filter(|c| c.0 != picked)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rest(&after), rest(&before));
+}
+
+#[test]
+fn test_wubi_and_pinyin_commits_learn_separate_habits() {
+    // Stage 2b: habit keys are per scheme family. `deng` is a Wubi code (有情) and a Pinyin
+    // reading (等); committing one must leave the other scheme's candidates bit-identical.
+    let mut engine = wubi_engine(true);
+    set_scheme(&mut engine, InputScheme::Full);
+    let full_before = fresh_cands(&mut engine, "test.pinyin", "deng");
+    assert_eq!(full_before[0].0, "等", "{full_before:?}");
+    assert!(full_before.iter().all(|c| c.0 != "有情"));
+
+    set_scheme(&mut engine, InputScheme::Wubi86);
+    let sid = engine.create_session("test.wubi");
+    let resp = type_keys(&mut engine, sid, "deng");
+    assert_eq!(resp.candidates[0].text, "有情");
+    assert_eq!(resp.candidates[0].kind, MatchKind::Shape);
+    let commit = engine.process_key(sid, key(b' ', 0x31), 1_000);
+    assert_eq!(commit.committed_text, "有情");
+    engine.destroy_session(sid);
+    let wubi_learned = fresh_cands(&mut engine, "test.wubi", "deng");
+    assert_eq!(engine.user_store().habit_count(), 1);
+
+    // Wubi commit -> Full Pinyin unchanged (no 有情 habit, no injected custom phrase).
+    set_scheme(&mut engine, InputScheme::Full);
+    assert_eq!(fresh_cands(&mut engine, "test.pinyin", "deng"), full_before);
+
+    // Pinyin commit -> Wubi unchanged.
+    let sid = engine.create_session("test.pinyin");
+    let _ = type_keys(&mut engine, sid, "deng");
+    let commit = engine.process_key(sid, key(b' ', 0x31), 1_000);
+    assert_eq!(commit.committed_text, "等");
+    engine.destroy_session(sid);
+    assert_eq!(engine.user_store().habit_count(), 2);
+    set_scheme(&mut engine, InputScheme::Wubi86);
+    assert_eq!(fresh_cands(&mut engine, "test.wubi", "deng"), wubi_learned);
+}
+
+#[test]
+fn test_commit_composition_commits_literal_typed_letters_when_switching_input_methods() {
+    for scheme in [
+        InputScheme::WubiPinyin,
+        InputScheme::Wubi86,
+        InputScheme::Full,
+    ] {
+        let mut engine = ChimeEngine::new(ChimeConfig {
+            scheme,
+            ..ChimeConfig::default()
+        });
+        let sid = engine.create_session("com.apple.Terminal");
+        let typed = type_keys(&mut engine, sid, "ssh");
+        assert!(!typed.preedit_text.is_empty(), "{scheme:?}: not composing");
+        let committed = engine.commit_composition_if_active(sid);
+        assert_eq!(committed.committed_text, "ssh", "{scheme:?}");
+        assert!(committed.preedit_text.is_empty(), "{scheme:?}");
+        assert!(committed.candidates.is_empty(), "{scheme:?}");
+        // TSM may call `commitComposition` and then `deactivateServer`: never commit twice.
+        let again = engine.commit_composition_if_active(sid);
+        assert!(again.committed_text.is_empty(), "{scheme:?}");
+    }
 }

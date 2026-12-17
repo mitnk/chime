@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
+use chime_phonetics::{FuzzyConfig, InputScheme};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -158,9 +158,14 @@ impl VoiceConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ChimeConfig {
-    /// Active keyboard scheme (`full`, `xiaohe`, `ziranma`, `microsoft`).
+    /// Active input scheme (`full`, `xiaohe`, `ziranma`, `microsoft`, `wubi86`, `wubi-pinyin`).
     #[serde(default)]
-    pub scheme: ShuangpinScheme,
+    pub scheme: InputScheme,
+    /// Wubi schemes only: pin exact code-table hits (one/two/three-key short codes and four-key
+    /// codes) to candidate slots `1..=k` in table order, immune to model reranking. `false`
+    /// restores the soft ranking (rollback switch).
+    #[serde(default = "default_true")]
+    pub wubi_pin_shortcodes: bool,
     /// Fuzzy Pinyin rules.
     #[serde(default)]
     pub fuzzy: FuzzyConfig,
@@ -293,7 +298,8 @@ const fn default_tier2_alpha() -> f32 {
 impl Default for ChimeConfig {
     fn default() -> Self {
         Self {
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
+            wubi_pin_shortcodes: true,
             fuzzy: FuzzyConfig::default(),
             pangu_spacing: true,
             chinese_punctuation: true,
@@ -401,6 +407,21 @@ fn normalize_voice_output_style(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_wubi_schemes_roundtrip_through_toml() -> Result<(), ConfigError> {
+        let full = ChimeConfig::from_toml_str("scheme = \"full\"\n")?;
+        assert_eq!(full.scheme, InputScheme::Full);
+        let wubi = ChimeConfig::from_toml_str("scheme = \"wubi86\"\n")?;
+        assert_eq!(wubi.scheme, InputScheme::Wubi86);
+        assert!(wubi.scheme.is_wubi() && !wubi.scheme.wubi_pinyin_fallback());
+        let hybrid = ChimeConfig::from_toml_str("scheme = \"wubi-pinyin\"\n")?;
+        assert_eq!(hybrid.scheme, InputScheme::WubiPinyin);
+        assert!(hybrid.scheme.wubi_pinyin_fallback());
+        // Unknown schemes must fail loudly rather than silently falling back to Pinyin.
+        assert!(ChimeConfig::from_toml_str("scheme = \"cangjie\"\n").is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_tier2_config_defaults_and_clamping() -> Result<(), ConfigError> {

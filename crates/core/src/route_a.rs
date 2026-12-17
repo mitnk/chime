@@ -7,8 +7,9 @@ use std::{
 };
 
 use chime_decoder::{Candidate, MatchKind};
+use chime_lexicon::HabitFamily;
 use chime_neural::{AsyncRerankHandle, RerankJob, RouteADecodeRequest, ScoringMode};
-use chime_phonetics::{ShuangpinScheme, shuangpin::shuangpin_initial_mask};
+use chime_phonetics::shuangpin::shuangpin_initial_mask;
 
 use crate::{ChimeEngine, RouteADispatch, TimingBudgetConfig, has_incomplete_syllable_tail};
 
@@ -29,7 +30,10 @@ impl ChimeEngine {
         need_cache_checkpoint: bool,
         stage1_cands: &[Candidate],
     ) -> RouteADispatch {
-        if !worker.has_constrained_decoder() || raw_clone.is_empty() {
+        // Route A constrains an autoregressive decoder with *Pinyin syllable* masks. Wubi codes
+        // carry no pronunciation, so the premise does not hold: never dispatch it for shape input.
+        if self.config.scheme.is_wubi() || !worker.has_constrained_decoder() || raw_clone.is_empty()
+        {
             return RouteADispatch::NotEligible;
         }
         if (self.config.uppercase_triggers_english
@@ -43,7 +47,7 @@ impl ChimeEngine {
 
         let lower_raw = raw_clone.to_ascii_lowercase();
         let has_left_ctx = !effective_left.trim().is_empty();
-        let is_single_syl = self.config.scheme == ShuangpinScheme::Full
+        let is_single_syl = self.config.scheme.uses_full_pinyin()
             && !raw_clone.contains('\'')
             && chime_phonetics::is_valid_syllable(&lower_raw);
         let is_single_syl_ctx = has_left_ctx && is_single_syl;
@@ -101,7 +105,7 @@ impl ChimeEngine {
         let last_b = lower_raw.as_bytes().last().copied().unwrap_or(0);
         let is_exact_canonical = chime_phonetics::can_segment_exact(&lower_raw);
         let is_known_en = self.lexicon.is_known_valid_english(&lower_raw);
-        let is_mid_syllable_partial = self.config.scheme == ShuangpinScheme::Full
+        let is_mid_syllable_partial = self.config.scheme.uses_full_pinyin()
             && raw_clone.len() >= 4
             && !has_stage1_exact
             && !is_exact_canonical
@@ -126,7 +130,7 @@ impl ChimeEngine {
             && lower_raw
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'));
-        let is_incomplete_tail = self.config.scheme == ShuangpinScheme::Full
+        let is_incomplete_tail = self.config.scheme.uses_full_pinyin()
             && !has_stage1_exact
             && !is_exact_canonical
             && !is_known_en
@@ -164,7 +168,7 @@ impl ChimeEngine {
             app_bundle_id: app_bundle_id.to_string(),
             left_context: effective_left.to_string(),
             raw_input: raw_clone.to_string(),
-            scheme: self.config.scheme,
+            scheme: self.config.scheme.pinyin_or_full(),
             fuzzy: self.config.fuzzy,
             pangu_spacing: self.config.pangu_spacing,
             scoring_mode: if is_single_syl_ctx || has_right_ctx {
@@ -213,17 +217,18 @@ impl ChimeEngine {
         if lower_raw.contains('\'') {
             return false;
         }
-        if self.config.scheme == ShuangpinScheme::Full {
-            self.config.fuzzy.lookup_exact(lower_raw).is_some()
-        } else {
+        if self.config.scheme.uses_full_pinyin() {
+            return self.config.fuzzy.lookup_exact(lower_raw).is_some();
+        }
+        self.config.scheme.shuangpin().is_some_and(|sp| {
             lower_raw.len() == 2
                 && !chime_phonetics::expand_shuangpin_pair(
-                    self.config.scheme,
+                    sp,
                     lower_raw.as_bytes()[0],
                     lower_raw.as_bytes()[1],
                 )
                 .is_empty()
-        }
+        })
     }
 
     #[cfg(feature = "neural-mlx")]
@@ -239,7 +244,7 @@ impl ChimeEngine {
     ) -> Vec<Candidate> {
         let lower_raw = raw_clone.to_ascii_lowercase();
         let is_single_syl_ctx = !effective_left.trim().is_empty()
-            && self.config.scheme == ShuangpinScheme::Full
+            && self.config.scheme.uses_full_pinyin()
             && !raw_clone.contains('\'')
             && chime_phonetics::is_valid_syllable(&lower_raw);
 
@@ -272,8 +277,11 @@ impl ChimeEngine {
         let mut merged_full: Vec<Candidate> = Vec::with_capacity(ncands.len() + stage1_full.len());
         let mut min_neural_score = f32::INFINITY;
         // An omitted final (including inside the sentence) is not a spelling correction.
-        let abbreviated = self.config.scheme != ShuangpinScheme::Full
-            && shuangpin_initial_mask(self.config.scheme, lower_raw.as_bytes()).contains(&true);
+        let abbreviated = self
+            .config
+            .scheme
+            .shuangpin()
+            .is_some_and(|sp| shuangpin_initial_mask(sp, lower_raw.as_bytes()).contains(&true));
         let merge_cfg = self.tuning.merge;
         let fusion_cfg = self.tuning.fusion;
         let has_left_ctx = !effective_left.trim().is_empty();
@@ -311,8 +319,13 @@ impl ChimeEngine {
                     .copied()
                     .unwrap_or(-6.0);
                 let user_habit = if nc.is_exact {
-                    self.user_store
-                        .score_boost(&lower_raw, &nc.text, app_bundle_id, now_epoch_secs)
+                    self.user_store.score_boost(
+                        HabitFamily::Pinyin,
+                        &lower_raw,
+                        &nc.text,
+                        app_bundle_id,
+                        now_epoch_secs,
+                    )
                 } else {
                     0.0
                 };
@@ -338,6 +351,7 @@ impl ChimeEngine {
             } else {
                 let habit_bonus = if nc.is_exact && nc.text.chars().count() >= 2 {
                     (self.user_store.score_boost(
+                        HabitFamily::Pinyin,
                         &lower_raw,
                         &nc.text,
                         app_bundle_id,

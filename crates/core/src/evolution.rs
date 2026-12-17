@@ -840,8 +840,18 @@ mod tests {
             "启动这个RFC的开发",
             2,
         );
-        store.record_negative_feedback("zhuliu", "主流", "驻留");
-        store.record_negative_feedback("zhuliu", "主流", "驻留");
+        store.record_negative_feedback(
+            chime_lexicon::HabitFamily::Pinyin,
+            "zhuliu",
+            "主流",
+            "驻留",
+        );
+        store.record_negative_feedback(
+            chime_lexicon::HabitFamily::Pinyin,
+            "zhuliu",
+            "主流",
+            "驻留",
+        );
 
         let opts = NightlyEvolutionOptions {
             force: true,

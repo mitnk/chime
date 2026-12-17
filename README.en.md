@@ -267,3 +267,5 @@ If you find Chime, its Route A Pinyin-constrained neural decoder, distillation p
 ## License
 
 Dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)). Third-party open lexical attributions are listed in [NOTICE](NOTICE).
+
+This branch (`wubi`) additionally bundles the Wubi 86 code table in [data/wubi86/](data/wubi86/): `wubi86.dict.yaml` from [rime/rime-wubi](https://github.com/rime/rime-wubi), **LGPL-3.0** (see [data/wubi86/LICENSE](data/wubi86/LICENSE), [AUTHORS](data/wubi86/AUTHORS), [NOTICE.md](data/wubi86/NOTICE.md)). Every packaged build ships `Chime.app/Contents/Resources/NOTICE` and `Contents/Resources/Licenses/` with the MIT/Apache/LGPL license texts, attributions, and the corresponding source `wubi86.dict.yaml`.

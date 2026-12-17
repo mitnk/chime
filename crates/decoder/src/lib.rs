@@ -5,22 +5,21 @@
 #![forbid(unsafe_code)]
 
 mod linguistics;
+mod wubi_pin;
 
 use std::collections::HashMap;
 
-use chime_lexicon::{Lexicon, UserStore, WordEntry};
+use chime_lexicon::{HabitFamily, Lexicon, UserStore, WordEntry};
+pub use chime_phonetics::InputScheme;
 use chime_phonetics::{
     CodeSwitchSignal, FuzzyConfig, ShuangpinScheme, SyllableId, TouchKeyHint, classify_code_switch,
     expand_shuangpin_initial, expand_shuangpin_pair, generate_touch_typo_variants,
     generate_typo_variants, lookup_syllable,
 };
+use chime_wubi::probe_lengths;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
-pub use crate::linguistics::{
-    apply_anti_jitter_freeze_window, apply_unmarked_pronoun_symmetry,
-    promote_top_completion_into_bar,
-};
 use crate::linguistics::{
     combine_beam_kind, compute_canonical_boundary_masks, cross_boundary_compound_chars,
     expand_fuzzy_prefix_queries, extract_context_anchors, extract_greedy_syllables,
@@ -28,6 +27,13 @@ use crate::linguistics::{
     is_grammatical_affix, is_transparent_particle, matches_expected_clause_prefix,
     merge_match_kind, promote_or_synthesize_pronoun_twin, prosodic_clitic_cohesion,
     select_neural_checkpoints, starts_with_tech_acronym_plus_pinyin, syntactic_transition_penalty,
+};
+pub use crate::{
+    linguistics::{
+        apply_anti_jitter_freeze_window, apply_unmarked_pronoun_symmetry,
+        promote_top_completion_into_bar,
+    },
+    wubi_pin::WubiPin,
 };
 
 /// Provenance of a decoded candidate span, used for UI hints (e.g. subtle typo underline).
@@ -48,6 +54,21 @@ pub enum MatchKind {
     Completion,
     /// Offline Unicode Emoji or Kaomoji suggestion (never steals `#1`, never pollutes LM context).
     Emoji,
+    /// Shape-based Wubi code-table hit (`j` -> `是`, `khlg` -> `中国`).
+    Shape,
+}
+
+impl MatchKind {
+    /// Habit family a commit of this kind learns into: Wubi code-table hits ([`Self::Shape`])
+    /// into [`HabitFamily::Wubi`], everything else into [`HabitFamily::Pinyin`].
+    #[must_use]
+    pub const fn habit_family(self) -> HabitFamily {
+        if matches!(self, Self::Shape) {
+            HabitFamily::Wubi
+        } else {
+            HabitFamily::Pinyin
+        }
+    }
 }
 
 /// Decoded candidate returned to the UI layer.
@@ -66,13 +87,14 @@ pub struct Candidate {
 
 /// Request context supplied on every keystroke decode.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DecodeContext<'a> {
     /// Left surrounding text before the cursor (up to ~64 chars for prefix KV-cache / bigram).
     pub left_context: &'a str,
     /// Active `macOS` host application bundle identifier (e.g. `com.microsoft.VSCode`).
     pub app_bundle_id: &'a str,
-    /// Active keyboard scheme (Full Pinyin or Shuangpin).
-    pub scheme: ShuangpinScheme,
+    /// Active input scheme (Pinyin variants, pure Wubi, or Wubi + Pinyin fallback).
+    pub scheme: InputScheme,
     /// Fuzzy Pinyin configuration.
     pub fuzzy: FuzzyConfig,
     /// Whether to insert Pangu half-width spaces at Chinese-English boundaries.
@@ -86,6 +108,9 @@ pub struct DecodeContext<'a> {
     /// Optional per-keystroke 2D touch-zone neighbor hints (`touch_hints.len() == raw_input.len()`
     /// when supplied by a mobile touchscreen keyboard; empty on hardware keyboards).
     pub touch_hints: &'a [TouchKeyHint],
+    /// Hard-pin exact Wubi code-table hits to slots `1..=k` (see [`WubiPin`]). Only read by the
+    /// Wubi schemes; `false` falls back to the soft `-1.20` ranking alone.
+    pub wubi_pin: bool,
 }
 
 impl Default for DecodeContext<'_> {
@@ -93,13 +118,14 @@ impl Default for DecodeContext<'_> {
         Self {
             left_context: "",
             app_bundle_id: "",
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             fuzzy: FuzzyConfig::default(),
             pangu_spacing: true,
             uppercase_triggers_english: true,
             english_auto_correct: true,
             now_epoch_secs: 0,
             touch_hints: &[],
+            wubi_pin: true,
         }
     }
 }
@@ -282,7 +308,7 @@ pub struct IncrementalDecodeCache {
     raw_input: String,
     left_context: String,
     app_bundle_id: String,
-    scheme: ShuangpinScheme,
+    scheme: InputScheme,
     fuzzy: FuzzyConfig,
     pangu_spacing: bool,
     english_auto_correct: bool,
@@ -372,7 +398,7 @@ impl LatticeDecoder {
         }
 
         let is_ms_shuangpin_ing =
-            ctx.scheme == ShuangpinScheme::Microsoft && raw_input.contains(';');
+            ctx.scheme.shuangpin() == Some(ShuangpinScheme::Microsoft) && raw_input.contains(';');
         let starts_upper_english =
             ctx.uppercase_triggers_english && raw_input.as_bytes()[0].is_ascii_uppercase();
         if !is_ms_shuangpin_ing
@@ -437,15 +463,15 @@ impl LatticeDecoder {
         let is_dev_app = UserStore::is_developer_app(ctx.app_bundle_id);
         let n = raw_input.len();
         let lower_all = raw_input.to_ascii_lowercase();
-        let full_is_canonical =
-            ctx.scheme == ShuangpinScheme::Full && chime_phonetics::can_segment_exact(&lower_all);
+        let pinyin_is_full = ctx.scheme.uses_full_pinyin();
+        let full_is_canonical = pinyin_is_full && chime_phonetics::can_segment_exact(&lower_all);
         // When typing a long Chinese sentence (`n >= 9`), half of all keystrokes temporarily end
         // with an unfinished 1..5-byte syllable prefix (`...gongyuanz`, `...jintia`, `...zhon`)
         // right after a 100% canonical Pinyin prefix. Treating that mid-syllable state as
         // `effectively_canonical` keeps `IncrementalDecodeCache` hot across every keystroke and
         // avoids launching ~2,500 bogus typo spans + ~200 English spellchecks across bytes 0..n!
-        let effectively_canonical = full_is_canonical
-            || (ctx.scheme == ShuangpinScheme::Full && is_mid_syllable_canonical_long(&lower_all));
+        let effectively_canonical =
+            full_is_canonical || (pinyin_is_full && is_mid_syllable_canonical_long(&lower_all));
 
         // Reuse prefix lattice edges & beam states when monotonically appending to a cached long
         // sentence with identical context/settings and matching 2D touch-hint prefix fingerprint!
@@ -461,7 +487,7 @@ impl LatticeDecoder {
             .get(cached_len)
             .zip(touch_fps.get(cached_len))
             .is_some_and(|(cached_fp, cur_fp)| cached_fp == cur_fp);
-        let can_reuse = ctx.scheme == ShuangpinScheme::Full
+        let can_reuse = ctx.scheme.supports_incremental_cache()
             && !has_final_reranker
             && !cache.raw_input.is_empty()
             && raw_input.len() > cached_len
@@ -855,7 +881,7 @@ impl LatticeDecoder {
         );
 
         // Persist cache for incremental appending on the next keystroke!
-        if ctx.scheme == ShuangpinScheme::Full && !has_final_reranker && n >= 8 {
+        if ctx.scheme.supports_incremental_cache() && !has_final_reranker && n >= 8 {
             cache.raw_input.clear();
             cache.raw_input.push_str(raw_input);
             cache.left_context.clear();
@@ -892,19 +918,18 @@ impl LatticeDecoder {
     ) -> Vec<Candidate> {
         let n = raw_input.len();
         let lower_all = raw_input.to_ascii_lowercase();
-        let single_exact_syl = if ctx.scheme == ShuangpinScheme::Full && !raw_input.contains('\'') {
+        let pinyin_is_full = ctx.scheme.uses_full_pinyin();
+        let single_exact_syl = if pinyin_is_full && !raw_input.contains('\'') {
             ctx.fuzzy.lookup_exact(&lower_all)
         } else {
             None
         };
-        let shuangpin_single_syls = if ctx.scheme != ShuangpinScheme::Full
-            && lower_all.len() == 2
-            && !raw_input.contains('\'')
-        {
-            let b = lower_all.as_bytes();
-            expand_shuangpin_pair(ctx.scheme, b[0], b[1])
-        } else {
-            SmallVec::new()
+        let shuangpin_single_syls = match ctx.scheme.shuangpin() {
+            Some(sp) if lower_all.len() == 2 && !raw_input.contains('\'') => {
+                let b = lower_all.as_bytes();
+                expand_shuangpin_pair(sp, b[0], b[1])
+            }
+            _ => SmallVec::new(),
         };
         let is_single_syllable_input =
             single_exact_syl.is_some() || !shuangpin_single_syls.is_empty();
@@ -964,7 +989,13 @@ impl LatticeDecoder {
                     0.0
                 } else {
                     user_store
-                        .score_boost(raw_input, &st.text, ctx.app_bundle_id, ctx.now_epoch_secs)
+                        .score_boost(
+                            st.kind.habit_family(),
+                            raw_input,
+                            &st.text,
+                            ctx.app_bundle_id,
+                            ctx.now_epoch_secs,
+                        )
                         .clamp(-1.25, 2.20)
                 };
                 // Demote rare single characters (`哏`, `艮`, `揯`) below top everyday 2-character
@@ -1007,7 +1038,7 @@ impl LatticeDecoder {
         // (`羽衣催舞` via `cuo -> cui`) steal Slot #1 in Frame-0 before Route A (`BI-12L`) scores
         // the true joint semantic likelihood.
         let full_is_canonical_pinyin =
-            ctx.scheme == ShuangpinScheme::Full && chime_phonetics::can_segment_exact(&lower_all);
+            pinyin_is_full && chime_phonetics::can_segment_exact(&lower_all);
         if full_is_canonical_pinyin
             && n >= 4
             && let Some(best_exact_score) = full_candidates
@@ -1040,15 +1071,24 @@ impl LatticeDecoder {
             false
         };
 
-        // Include custom user-coined full phrases from L1 Cedar trie!
-        for (surf, weight) in user_store.lookup_custom_phrases(&lower_all) {
-            if !full_candidates.iter().any(|c| c.text == *surf) {
-                full_candidates.push(Candidate {
-                    text: surf.clone(),
-                    score: -2.0 + (1.0 + weight).ln(),
-                    kind: MatchKind::Exact,
-                    consumed_bytes: n,
-                });
+        // Include custom user-coined full phrases from L1 Cedar trie! Only the habit families this
+        // scheme decodes are read; a Wubi-learned phrase keeps `Shape` so re-committing it learns
+        // into the Wubi family again.
+        for family in custom_phrase_families(ctx.scheme) {
+            let kind = if family == HabitFamily::Wubi {
+                MatchKind::Shape
+            } else {
+                MatchKind::Exact
+            };
+            for (surf, weight) in user_store.lookup_custom_phrases(family, &lower_all) {
+                if !full_candidates.iter().any(|c| c.text == *surf) {
+                    full_candidates.push(Candidate {
+                        text: surf.clone(),
+                        score: -2.0 + (1.0 + weight).ln(),
+                        kind,
+                        consumed_bytes: n,
+                    });
+                }
             }
         }
 
@@ -1096,7 +1136,8 @@ impl LatticeDecoder {
         // syllables are typed — kept strictly as `MatchKind::Completion` for Tab-only triggering
         // (never promoted into numbered candidate bar slots, and never matching 3-syllable everyday
         // phrases like `wozhengchang` into obscure opera lines).
-        if let Some(exact_syls) = extract_greedy_syllables(&lower_all, ctx.scheme)
+        if let Some(pinyin_scheme) = ctx.scheme.pinyin()
+            && let Some(exact_syls) = extract_greedy_syllables(&lower_all, pinyin_scheme)
             && exact_syls.len() >= 4
         {
             for (q_syls, fz_pen) in expand_fuzzy_prefix_queries(&exact_syls, &ctx.fuzzy) {
@@ -1160,7 +1201,7 @@ impl LatticeDecoder {
         // Pinyin (fuzzy OFF) yields only low per-syllable exact likelihood (`< -3.05` nats/syl),
         // probe single-syllable nasal slips with a fixed channel penalty (`-1.85`) so normal exact
         // words pay zero latency and are never hijacked.
-        if ctx.scheme == ShuangpinScheme::Full
+        if pinyin_is_full
             && !ctx.fuzzy.in_ing
             && !ctx.fuzzy.en_eng
             && !is_single_syllable_input
@@ -1355,15 +1396,17 @@ impl LatticeDecoder {
                 if cand.kind == MatchKind::Completion || cand.kind == MatchKind::Emoji {
                     continue;
                 }
+                let family = cand.kind.habit_family();
                 let has_habit = user_store.score_boost(
+                    family,
                     &lower_all,
                     &cand.text,
                     ctx.app_bundle_id,
                     ctx.now_epoch_secs,
                 ) > 0.05;
                 let has_app = !ctx.app_bundle_id.is_empty()
-                    && user_store.score_boost(&lower_all, &cand.text, ctx.app_bundle_id, 0)
-                        > user_store.score_boost(&lower_all, &cand.text, "", 0) + 0.01;
+                    && user_store.score_boost(family, &lower_all, &cand.text, ctx.app_bundle_id, 0)
+                        > user_store.score_boost(family, &lower_all, &cand.text, "", 0) + 0.01;
                 let feats = chime_lexicon::compute_surface_features(
                     &cand.text,
                     cand.kind == MatchKind::Exact,
@@ -1407,7 +1450,8 @@ impl LatticeDecoder {
             .first()
             .map_or(0, |c| c.text.chars().count());
         if !is_single_syllable_input {
-            let has_user_coined = !user_store.lookup_custom_phrases(&lower_all).is_empty();
+            let has_user_coined = custom_phrase_families(ctx.scheme)
+                .any(|f| !user_store.lookup_custom_phrases(f, &lower_all).is_empty());
             let has_slot2_completion = full_candidates
                 .get(1)
                 .is_some_and(|c| c.kind == MatchKind::Completion);
@@ -1545,13 +1589,15 @@ impl LatticeDecoder {
                     || e.end == n
                     || chime_phonetics::can_segment_exact(&lower_all[e.end..]))
         }) {
-            if ctx.scheme == ShuangpinScheme::Full {
+            if pinyin_is_full {
                 if let Some(sid) = ctx.fuzzy.lookup_exact(&lower_all[..lead.end]) {
                     full_tail_syls.push((sid, lead.end));
                 }
-            } else if lead.end == 2 {
+            } else if let Some(sp) = ctx.scheme.shuangpin()
+                && lead.end == 2
+            {
                 let b = lower_all.as_bytes();
-                for sid in expand_shuangpin_pair(ctx.scheme, b[0], b[1]) {
+                for sid in expand_shuangpin_pair(sp, b[0], b[1]) {
                     full_tail_syls.push((sid, 2));
                 }
             }
@@ -1635,6 +1681,15 @@ impl LatticeDecoder {
             });
         }
 
+        // Wubi Pin Invariant: after every rerank, filter, and truncation above, an exact
+        // whole-buffer Wubi code owns slots `1..=k` in table order. This also re-injects table
+        // phrases the single-syllable filter removed (`deng` -> `有情`).
+        if ctx.wubi_pin
+            && let Some(pin) = WubiPin::resolve(raw_input, lexicon, ctx.scheme)
+        {
+            pin.enforce(&mut full_candidates);
+        }
+
         full_candidates
     }
 
@@ -1653,61 +1708,82 @@ impl LatticeDecoder {
     ) {
         let _ = self;
         let n = raw_input.len();
-        let syl_edges = Self::build_syllable_spans(lower, ctx, full_is_canonical, start_from);
 
-        Self::populate_mandarin_edges(
-            lower,
-            &syl_edges,
-            full_is_canonical,
-            start_from,
-            lexicon,
-            user_store,
-            ctx.app_bundle_id,
-            ctx.now_epoch_secs,
-            is_dev_app,
-            edges,
-        );
+        // Shape (Wubi) track: direct, bounded edge generation that never uses the syllable stack.
+        //
+        // In `wubi-pinyin` mode a long *canonical Pinyin* sentence is unambiguously meant as
+        // Pinyin: any 4-letter Wubi code that happens to prefix it (`niha` in `nihao`) would only
+        // add noise. Keep the Wubi track for short queries and for non-canonical buffers (Wubi
+        // multi-word typing) only.
+        let wubi_track_enabled = ctx.scheme.is_wubi()
+            && !(ctx.scheme.wubi_pinyin_fallback()
+                && n > chime_wubi::MAX_CODE_LEN
+                && full_is_canonical);
+        let whole_buffer_is_wubi_code = wubi_track_enabled
+            && Self::populate_wubi_edges(
+                lower, start_from, lexicon, user_store, ctx, is_dev_app, edges,
+            );
 
-        // Super-abbreviation initial skeletons (`zgr` -> `中国人`, `wsm` -> `为什么`, `bzd` ->
-        // `不知道`): only trigger on whole-input abbreviation queries (or explicit `'`-delimited
-        // spans), NEVER mid-syllable inside a valid full-Pinyin sentence where nasal codas (`ng` +
-        // `d/z/s/c/l/h`) would otherwise hallucinate `戈达尔(gde)` / `工作(gz)` / `能够(ng)`!
-        if ctx.scheme == ShuangpinScheme::Full {
-            let full_is_canon_4 = n >= 4 && full_is_canonical;
-            for start in start_from..n {
-                let left_delimited = start == 0 || lower.as_bytes()[start - 1] == b'\'';
-                if full_is_canon_4 && start > 0 {
-                    break;
+        // Pinyin track: skipped entirely for pure Wubi, kept as the fallback for `wubi-pinyin`.
+        if ctx.scheme.pinyin().is_some() {
+            let syl_edges = Self::build_syllable_spans(lower, ctx, full_is_canonical, start_from);
+
+            Self::populate_mandarin_edges(
+                lower,
+                &syl_edges,
+                full_is_canonical,
+                start_from,
+                lexicon,
+                user_store,
+                ctx.app_bundle_id,
+                ctx.now_epoch_secs,
+                is_dev_app,
+                edges,
+            );
+
+            // Super-abbreviation initial skeletons (`zgr` -> `中国人`, `wsm` -> `为什么`, `bzd` ->
+            // `不知道`): only trigger on whole-input abbreviation queries (or explicit
+            // `'`-delimited spans), NEVER mid-syllable inside a valid full-Pinyin sentence where
+            // nasal codas (`ng` + `d/z/s/c/l/h`) would otherwise hallucinate `戈达尔(gde)` /
+            // `工作(gz)` / `能够(ng)`!
+            if ctx.scheme.uses_full_pinyin() {
+                let full_is_canon_4 = n >= 4 && full_is_canonical;
+                for start in start_from..n {
+                    let left_delimited = start == 0 || lower.as_bytes()[start - 1] == b'\'';
+                    if full_is_canon_4 && start > 0 {
+                        break;
+                    }
+                    for len in 2..=6.min(n - start) {
+                        let end = start + len;
+                        let right_delimited = end == n || lower.as_bytes()[end] == b'\'';
+                        if full_is_canon_4 && (!left_delimited || !right_delimited) {
+                            continue;
+                        }
+                        let sub = &lower[start..end];
+                        if !sub.bytes().all(|b| b.is_ascii_lowercase())
+                            || chime_phonetics::is_valid_syllable(sub)
+                        {
+                            continue;
+                        }
+                        for entry in lexicon.lookup_skeleton(sub).into_iter().take(3) {
+                            edges[start].push(LatticeEdge {
+                                end,
+                                surface: entry.surface,
+                                score: entry.log_prob - 1.35,
+                                kind: MatchKind::Abbreviation,
+                                is_english: false,
+                            });
+                        }
+                    }
                 }
-                for len in 2..=6.min(n - start) {
-                    let end = start + len;
-                    let right_delimited = end == n || lower.as_bytes()[end] == b'\'';
-                    if full_is_canon_4 && (!left_delimited || !right_delimited) {
-                        continue;
-                    }
-                    let sub = &lower[start..end];
-                    if !sub.bytes().all(|b| b.is_ascii_lowercase())
-                        || chime_phonetics::is_valid_syllable(sub)
-                    {
-                        continue;
-                    }
-                    for entry in lexicon.lookup_skeleton(sub).into_iter().take(3) {
-                        edges[start].push(LatticeEdge {
-                            end,
-                            surface: entry.surface,
-                            score: entry.log_prob - 1.35,
-                            kind: MatchKind::Abbreviation,
-                            is_english: false,
-                        });
-                    }
+                // Mixed Jianpin + Quanpin 2-syllable phrase matching (`kyi` -> `可以`, `bshi` ->
+                // `不是`, `zme` -> `怎么`, `rguo` -> `如果`, `zhdao` -> `知道`, `xianz` -> `现在`,
+                // `nikyi` -> `你可以`, `zhegekyi` -> `这个可以`): only runs when
+                // `!full_is_canonical` (0 us overhead and 0% regression on canonical full-Pinyin
+                // sentences!).
+                if !full_is_canonical {
+                    Self::populate_mixed_jianpin_edges(lower, start_from, lexicon, edges);
                 }
-            }
-            // Mixed Jianpin + Quanpin 2-syllable phrase matching (`kyi` -> `可以`, `bshi` ->
-            // `不是`, `zme` -> `怎么`, `rguo` -> `如果`, `zhdao` -> `知道`, `xianz` -> `现在`,
-            // `nikyi` -> `你可以`, `zhegekyi` -> `这个可以`): only runs when `!full_is_canonical`
-            // (0 us overhead and 0% regression on canonical full-Pinyin sentences!).
-            if !full_is_canonical {
-                Self::populate_mixed_jianpin_edges(lower, start_from, lexicon, edges);
             }
         }
 
@@ -1723,6 +1799,9 @@ impl LatticeDecoder {
             (Vec::new(), Vec::new())
         };
         let use_boundary_mask = !can_reach_left.is_empty();
+        // Shuangpin pairs are short lowercase bigrams, so its English rules are stricter. Every
+        // other scheme (Full Pinyin and both Wubi modes) shares the Full-Pinyin English track.
+        let is_shuangpin = ctx.scheme.shuangpin().is_some();
 
         for start in start_from..n {
             if use_boundary_mask && !can_reach_left[start] {
@@ -1735,8 +1814,7 @@ impl LatticeDecoder {
                 }
                 let raw_sub = &raw_input[start..end];
                 let lower_sub = &lower[start..end];
-                if ctx.scheme != ShuangpinScheme::Full && raw_sub == lower_sub && (end - start) <= 4
-                {
+                if is_shuangpin && raw_sub == lower_sub && (end - start) <= 4 {
                     continue;
                 }
                 if let Some(eng) = lexicon.lookup_english(lower_sub) {
@@ -1759,7 +1837,7 @@ impl LatticeDecoder {
                     // (`jiandan` -> `ji + and + an`) when the user typed no uppercase cue and the
                     // word is neither a tech term nor proper-cased!
                     if is_generic_lower {
-                        if ctx.scheme != ShuangpinScheme::Full {
+                        if is_shuangpin {
                             // Suppress internal generic English fragments from tearing apart
                             // Shuangpin pairs, while allowing whole-input English words (`>= 5`
                             // chars, e.g. `action`, `chrome`, `milestone`, `insights`, #40) to
@@ -1820,7 +1898,7 @@ impl LatticeDecoder {
                         kind: MatchKind::CodeSwitch,
                         is_english: true,
                     });
-                } else if ctx.scheme == ShuangpinScheme::Full {
+                } else if !is_shuangpin {
                     if !(full_is_canonical && is_pure_lower && !(start == 0 && end == n)) {
                         Self::populate_english_typo_edges(
                             raw_sub,
@@ -1890,6 +1968,95 @@ impl LatticeDecoder {
                 }
             }
         }
+
+        // Wubi-with-Pinyin-fallback: when the whole (short) buffer is a complete Wubi code, keep
+        // the Pinyin homophone track in the candidate list but rank it below the shape hits. A
+        // full-span code is at most four keys, so long Pinyin sentences are never penalised.
+        if ctx.scheme.wubi_pinyin_fallback() && whole_buffer_is_wubi_code {
+            for bucket in edges.iter_mut() {
+                for edge in bucket.iter_mut() {
+                    if !edge.is_english && edge.kind != MatchKind::Shape {
+                        edge.score -= WUBI_FALLBACK_PINYIN_PENALTY;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Direct Wubi code -> lattice edge generation.
+    ///
+    /// Unlike the Pinyin syllable stack this never composes multiple code units: each candidate
+    /// code consumes one contiguous key span. `chime_wubi::probe_lengths` bounds the fan-out to
+    /// `<= 4` lengths per byte position.
+    ///
+    /// Returns whether the whole buffer (`0..n`) is itself an exact code in the lexicon.
+    #[allow(clippy::too_many_arguments)]
+    fn populate_wubi_edges(
+        lower: &str,
+        start_from: usize,
+        lexicon: &Lexicon,
+        user_store: &UserStore,
+        ctx: &DecodeContext<'_>,
+        is_dev_app: bool,
+        edges: &mut [Vec<LatticeEdge>],
+    ) -> bool {
+        let n = lower.len();
+        let mut whole_buffer_hit = false;
+        for start in start_from..n {
+            // One edge per surface: a surface can be reachable from several code lengths
+            // (`中` = `k` / `kh` / `khk`). Keep the best-scoring interpretation; `specificity`
+            // makes the longer code win when the table scores tie.
+            let mut best: SmallVec<[(String, f32, usize); 8]> = SmallVec::new();
+            for len in probe_lengths(start, n) {
+                let end = start + len;
+                let code = &lower[start..end];
+                let Ok(ids) = chime_wubi::encode_code(code) else {
+                    continue;
+                };
+                let is_full_span = start == 0 && end == n;
+                for entry in lexicon.lookup_exact_with_limit(&ids, WUBI_LOOKUP_LIMIT) {
+                    whole_buffer_hit |= is_full_span;
+                    let chars = entry.surface.chars().count();
+                    let user_bonus = scoped_habit_bonus(
+                        user_store,
+                        HabitFamily::Wubi,
+                        code,
+                        &entry.surface,
+                        chars == 1,
+                        is_full_span,
+                        ctx.app_bundle_id,
+                        ctx.now_epoch_secs,
+                    );
+                    let tech_bonus = if is_dev_app && entry.is_tech_term {
+                        0.45
+                    } else {
+                        0.0
+                    };
+                    let score = wubi_pin::static_shape_score(entry.log_prob, len, chars)
+                        + user_bonus
+                        + tech_bonus;
+                    match best.iter_mut().find(|(surf, _, _)| *surf == entry.surface) {
+                        Some(slot) => {
+                            if score > slot.1 {
+                                slot.1 = score;
+                                slot.2 = end;
+                            }
+                        }
+                        None => best.push((entry.surface, score, end)),
+                    }
+                }
+            }
+            for (surface, score, end) in best {
+                edges[start].push(LatticeEdge {
+                    end,
+                    surface,
+                    score,
+                    kind: MatchKind::Shape,
+                    is_english: false,
+                });
+            }
+        }
+        whole_buffer_hit
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1991,15 +2158,19 @@ impl LatticeDecoder {
         let has_touch_hints =
             ctx.touch_hints.len() == n && ctx.touch_hints.iter().any(|h| !h.neighbors.is_empty());
 
-        let initial_mask = (ctx.scheme != ShuangpinScheme::Full)
-            .then(|| chime_phonetics::shuangpin::shuangpin_initial_mask(ctx.scheme, bytes));
+        let shuangpin = ctx.scheme.shuangpin().map(|sp| {
+            (
+                sp,
+                chime_phonetics::shuangpin::shuangpin_initial_mask(sp, bytes),
+            )
+        });
         for i in start_from..n {
             if bytes[i] == b'\'' {
                 continue;
             }
-            if let Some(mask) = &initial_mask {
+            if let Some(&(pinyin_scheme, ref mask)) = shuangpin.as_ref() {
                 if i + 2 <= n {
-                    for id in expand_shuangpin_pair(ctx.scheme, bytes[i], bytes[i + 1]) {
+                    for id in expand_shuangpin_pair(pinyin_scheme, bytes[i], bytes[i + 1]) {
                         spans[i].push((i + 2, id, 0.0, MatchKind::Exact));
                         let canonical = chime_phonetics::canonical_syllable(id);
                         for (fid, pen) in ctx.fuzzy.expand(canonical) {
@@ -2014,7 +2185,7 @@ impl LatticeDecoder {
                                 continue;
                             }
                             let score = -(0.45 + alt.cost);
-                            for id in expand_shuangpin_pair(ctx.scheme, k, bytes[i + 1]) {
+                            for id in expand_shuangpin_pair(pinyin_scheme, k, bytes[i + 1]) {
                                 if !spans[i]
                                     .iter()
                                     .any(|&(e, existing, _, _)| e == i + 2 && existing == id)
@@ -2029,7 +2200,7 @@ impl LatticeDecoder {
                                 continue;
                             }
                             let score = -(0.45 + alt.cost);
-                            for id in expand_shuangpin_pair(ctx.scheme, bytes[i], k) {
+                            for id in expand_shuangpin_pair(pinyin_scheme, bytes[i], k) {
                                 if !spans[i]
                                     .iter()
                                     .any(|&(e, existing, _, _)| e == i + 2 && existing == id)
@@ -2041,7 +2212,7 @@ impl LatticeDecoder {
                     }
                 }
                 if mask[i] {
-                    for id in expand_shuangpin_initial(ctx.scheme, bytes[i]) {
+                    for id in expand_shuangpin_initial(pinyin_scheme, bytes[i]) {
                         spans[i].push((
                             i + 1,
                             id,
@@ -2414,32 +2585,17 @@ impl LatticeDecoder {
                     } else {
                         0.0
                     };
-                    // Scope personal habits carefully:
-                    // - Single-character habits apply ONLY to 1-syllable queries (`[-1.5, 1.35]`).
-                    // - Multi-character habits on internal sub-edges of a longer sentence are
-                    //   tightly bounded (`[-0.60, 0.65]`) so an everyday 2-char habit (`几个`) can
-                    //   never tear apart a valid 3-char word (`这几个`) or drown out LM scores!
-                    // - Exact full-span matches (`start == 0 && cur_end == n`) are capped at
-                    //   `[-1.50, 2.20]` so habits promote preferred words without pushing valid
-                    //   homophones outside Stage-2's neural reranking window.
-                    let is_full_span_edge = start == 0 && cur_end == n;
-                    let user_bonus = if is_single_char && !is_full_span_edge {
-                        0.0
-                    } else {
-                        let raw_boost = user_store.score_boost(
-                            raw_slice,
-                            &entry.surface,
-                            app_bundle_id,
-                            now_secs,
-                        );
-                        if is_single_char {
-                            raw_boost.clamp(-1.5, 1.35)
-                        } else if is_full_span_edge {
-                            raw_boost.clamp(-1.5, 2.20)
-                        } else {
-                            raw_boost.clamp(-0.60, 0.65)
-                        }
-                    };
+                    // Personal habits, scoped by span (see `scoped_habit_bonus`).
+                    let user_bonus = scoped_habit_bonus(
+                        user_store,
+                        HabitFamily::Pinyin,
+                        raw_slice,
+                        &entry.surface,
+                        is_single_char,
+                        start == 0 && cur_end == n,
+                        app_bundle_id,
+                        now_secs,
+                    );
                     // Information-theoretic frequency-calibrated lexical cohesion bonus:
                     // Genuine common compounds (`现在 -3.3`, `方案 -3.7`, `安静 -4.3`) receive
                     // strong multi-syllable cohesion, while rare proper names (`李德 -5.45`, `得数
@@ -2758,6 +2914,71 @@ fn full_pinyin_continuation_mask(prefix: &str) -> u32 {
     mask
 }
 
+/// Score handicap applied to every non-Shape, non-English edge in `wubi-pinyin` mode when the
+/// whole buffer is an exact Wubi code, so shape hits rank above the Pinyin fallback.
+const WUBI_FALLBACK_PINYIN_PENALTY: f32 = 1.20;
+
+/// Maximum code-table entries read per probed Wubi code.
+const WUBI_LOOKUP_LIMIT: usize = 24;
+
+/// Personal-habit bonus for a lexicon edge, shared by the Pinyin and Wubi edge generators. Each
+/// generator reads its own `family`, so Wubi and Pinyin learning never cross.
+///
+/// - Single-character habits apply ONLY to whole-buffer edges (`[-1.5, 1.35]`).
+/// - Multi-character habits on internal sub-edges of a longer sentence are tightly bounded
+///   (`[-0.60, 0.65]`) so an everyday 2-char habit (`几个`) can never tear apart a valid 3-char
+///   word (`这几个`) or drown out LM scores!
+/// - Exact full-span matches are capped at `[-1.50, 2.20]` so habits promote preferred words
+///   without pushing valid alternatives outside Stage-2's neural reranking window.
+#[allow(clippy::too_many_arguments)]
+fn scoped_habit_bonus(
+    user_store: &UserStore,
+    family: HabitFamily,
+    reading: &str,
+    surface: &str,
+    is_single_char: bool,
+    is_full_span: bool,
+    app_bundle_id: &str,
+    now_secs: u64,
+) -> f32 {
+    if is_single_char && !is_full_span {
+        return 0.0;
+    }
+    let raw = user_store.score_boost(family, reading, surface, app_bundle_id, now_secs);
+    if is_single_char {
+        raw.clamp(-1.5, 1.35)
+    } else if is_full_span {
+        raw.clamp(-1.5, 2.20)
+    } else {
+        raw.clamp(-0.60, 0.65)
+    }
+}
+
+/// Habit families whose custom user phrases `scheme` reads: Wubi for both Wubi modes, Pinyin for
+/// every mode with a Pinyin track (so `wubi-pinyin` reads both, Wubi first).
+fn custom_phrase_families(scheme: InputScheme) -> impl Iterator<Item = HabitFamily> {
+    [
+        (scheme.is_wubi(), HabitFamily::Wubi),
+        (scheme.pinyin().is_some(), HabitFamily::Pinyin),
+    ]
+    .into_iter()
+    .filter_map(|(on, family)| on.then_some(family))
+}
+
+/// Scheme-dispatching grey-key mask used by the UI layer.
+///
+/// Wubi never greys out a letter while the buffer is plain lowercase: pure Wubi composes
+/// multi-word runs past four keys (`khlgwwww` -> `中国人`) and `wubi-pinyin` may fall back to an
+/// arbitrarily long Pinyin sentence. Pinyin modes delegate to [`valid_next_pinyin_keys`].
+#[must_use]
+pub fn valid_next_keys(raw_buffer: &str, scheme: InputScheme) -> u32 {
+    match scheme.pinyin() {
+        Some(pinyin) if !scheme.is_wubi() => valid_next_pinyin_keys(raw_buffer, pinyin),
+        _ if raw_buffer.bytes().all(|b| b.is_ascii_lowercase()) => (1u32 << 26) - 1,
+        _ => 0,
+    }
+}
+
 /// Computes a 26-bit lowercase ASCII mask (`bit 0 = 'a' .. bit 25 = 'z'`) of letters that can
 /// validly continue the trailing partial syllable in `raw_buffer` under `scheme` (or start a new
 /// syllable when `raw_buffer` ends at a complete syllable boundary).
@@ -2898,9 +3119,9 @@ mod tests {
         let dec = LatticeDecoder::new();
         let store = UserStore::new();
         for scheme in [
-            ShuangpinScheme::Xiaohe,
-            ShuangpinScheme::Ziranma,
-            ShuangpinScheme::Microsoft,
+            InputScheme::Xiaohe,
+            InputScheme::Ziranma,
+            InputScheme::Microsoft,
         ] {
             let ctx = DecodeContext {
                 scheme,
@@ -2936,9 +3157,9 @@ mod tests {
         let dec = LatticeDecoder::new();
         let store = UserStore::new();
         for scheme in [
-            ShuangpinScheme::Xiaohe,
-            ShuangpinScheme::Ziranma,
-            ShuangpinScheme::Microsoft,
+            InputScheme::Xiaohe,
+            InputScheme::Ziranma,
+            InputScheme::Microsoft,
         ] {
             let ctx = DecodeContext {
                 scheme,
@@ -3525,8 +3746,14 @@ mod tests {
 
         let mut store = UserStore::new();
         // Simulate GitHub #49: user types `nihao` and picks #2 (`你号`) once.
-        store.record_negative_feedback("nihao", "你好", "你号");
-        store.record_commit("nihao", "你号", "com.apple.Notes", 1_000);
+        store.record_negative_feedback(HabitFamily::Pinyin, "nihao", "你好", "你号");
+        store.record_commit(
+            HabitFamily::Pinyin,
+            "nihao",
+            "你号",
+            "com.apple.Notes",
+            1_000,
+        );
 
         let dec = LatticeDecoder::new();
         let ctx = DecodeContext {
@@ -3564,7 +3791,7 @@ mod tests {
         let store = UserStore::new();
         let dec = LatticeDecoder::new();
         let ctx = DecodeContext {
-            scheme: ShuangpinScheme::Xiaohe,
+            scheme: InputScheme::Xiaohe,
             ..DecodeContext::default()
         };
 

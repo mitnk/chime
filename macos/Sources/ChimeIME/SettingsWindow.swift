@@ -165,11 +165,13 @@ struct ChimeSettingsView: View {
     private var generalAndShortcutsTab: some View {
         Form {
             Section("输入方案") {
-                Picker("拼音方案", selection: $config.scheme) {
+                Picker("输入方案", selection: $config.scheme) {
                     Text("全拼（支持超级简拼与自动纠错）").tag("full")
                     Text("小鹤双拼").tag("xiaohe")
                     Text("自然码双拼").tag("ziranma")
                     Text("微软双拼").tag("microsoft")
+                    Text("五笔 86（纯字形）").tag("wubi86")
+                    Text("五笔 86 + 拼音回退").tag("wubi-pinyin")
                 }
             }
 

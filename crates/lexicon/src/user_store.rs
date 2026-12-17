@@ -1,6 +1,10 @@
 //! Adaptive user lexicon backed by an in-memory fast cache (`Cedar` prefix trie + hash maps)
 //! and durable `SQLite` (`WAL` mode) persistence for habits, per-App affinity, and negative
 //! feedback.
+//!
+//! Reading-keyed data (habits, the custom-phrase trie built from them, and negative feedback) is
+//! kept per [`HabitFamily`], so a Wubi code and a Pinyin reading never share a learning key.
+//! Surface-keyed data (per-App affinity, user bigrams) is shared by both families.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -30,6 +34,90 @@ pub struct UserHabit {
     pub last_used_epoch_secs: u64,
     /// Total lifetime commits.
     pub commit_count: u64,
+}
+
+/// Scheme family of a reading-keyed habit: the same keys (`ji`) are a Wubi code in one family and
+/// a Pinyin reading in the other, and learning in one must never move ranking in the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HabitFamily {
+    /// Pinyin (full, shuangpin, the `wubi-pinyin` fallback track) and every non-Wubi commit.
+    #[default]
+    Pinyin = 0,
+    /// Commits of candidates that came from Wubi code-table edges (`MatchKind::Shape`).
+    Wubi = 1,
+}
+
+impl HabitFamily {
+    const fn from_db(value: i64) -> Option<Self> {
+        match value {
+            0 => Some(Self::Pinyin),
+            1 => Some(Self::Wubi),
+            _ => None,
+        }
+    }
+}
+
+/// Reading-keyed habit data of one [`HabitFamily`].
+struct FamilyHabits {
+    /// `(normalized_reading, surface) -> UserHabit` (zero-allocation borrowed lookups).
+    habits: HashMap<PairKey, UserHabit>,
+    /// Fast dynamic prefix Double-Array Trie (`cedarwood`) of custom user readings.
+    custom_words: HashMap<String, Vec<(String, f32)>>,
+    reading_trie: Cedar,
+    /// Negative feedback indexed by `normalized_reading` for O(1) lookup in
+    /// [`UserStore::score_boost`]: `reading -> Vec<(rejected_surface, preferred_surface, count)>`.
+    negative_overrides: HashMap<String, Vec<(String, String, u32)>>,
+}
+
+impl FamilyHabits {
+    fn new() -> Self {
+        Self {
+            habits: HashMap::new(),
+            custom_words: HashMap::new(),
+            reading_trie: Cedar::new(),
+            negative_overrides: HashMap::new(),
+        }
+    }
+
+    fn index_custom_phrase(&mut self, reading: &str, surface: &str, weight: f32) {
+        let _ = self.reading_trie.update(reading, 1);
+        let list = self.custom_words.entry(reading.to_string()).or_default();
+        if let Some(existing) = list.iter_mut().find(|(s, _)| s == surface) {
+            existing.1 = weight;
+        } else {
+            list.push((surface.to_string(), weight));
+        }
+        list.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
+
+    fn upsert_negative_override(
+        &mut self,
+        reading: &str,
+        rejected: &str,
+        preferred: &str,
+        value: u32,
+        increment: bool,
+    ) -> u32 {
+        let bucket = self
+            .negative_overrides
+            .entry(reading.to_string())
+            .or_default();
+        if let Some(existing) = bucket
+            .iter_mut()
+            .find(|(rej, pref, _)| rej == rejected && pref == preferred)
+        {
+            if increment {
+                existing.2 = existing.2.saturating_add(value);
+            } else {
+                existing.2 = existing.2.max(value);
+            }
+            existing.2
+        } else {
+            bucket.push((rejected.to_string(), preferred.to_string(), value));
+            value
+        }
+    }
 }
 
 /// Portable, privacy-safe snapshot of learned personal language habits exported/imported as a
@@ -64,7 +152,10 @@ pub struct UserSyncSnapshot {
 /// Exported personal word-habit row.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserSyncHabit {
-    /// Normalized Pinyin / Shuangpin reading.
+    /// Scheme family of the reading key (old snapshots default to Pinyin).
+    #[serde(default)]
+    pub family: HabitFamily,
+    /// Normalized Pinyin / Wubi reading.
     pub reading: String,
     /// Committed Chinese / mixed surface text.
     pub surface: String,
@@ -103,6 +194,9 @@ pub struct UserSyncAppAffinity {
 /// Exported negative feedback preference row.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserSyncNegativeFeedback {
+    /// Scheme family of the reading key (old snapshots default to Pinyin).
+    #[serde(default)]
+    pub family: HabitFamily,
     /// Reading where the correction occurred.
     pub reading: String,
     /// Candidate surface rejected via Backspace.
@@ -191,14 +285,8 @@ pub struct TypingSample {
 
 /// Online user adaptation store with zero-blocking RAM reads and `SQLite` WAL write-through.
 pub struct UserStore {
-    /// `(normalized_reading, surface) -> UserHabit` (zero-allocation borrowed lookups).
-    habits: HashMap<PairKey, UserHabit>,
-    /// Fast dynamic prefix Double-Array Trie (`cedarwood`) of custom user readings.
-    custom_words: HashMap<String, Vec<(String, f32)>>,
-    reading_trie: Cedar,
-    /// Backspace negative feedback indexed by `normalized_reading` for O(1) lookup in
-    /// [`Self::score_boost`]: `reading -> Vec<(rejected_surface, preferred_surface, count)>`.
-    negative_overrides: HashMap<String, Vec<(String, String, u32)>>,
+    /// Reading-keyed habits, custom phrases, and negative feedback indexed by `HabitFamily`.
+    families: [FamilyHabits; 2],
     /// Per-App word affinity: `(app_bundle_id, surface) -> count` (zero-allocation borrowed
     /// lookups).
     app_affinity: HashMap<PairKey, u32>,
@@ -231,8 +319,15 @@ pub struct UserStore {
 impl std::fmt::Debug for UserStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UserStore")
-            .field("habits_len", &self.habits.len())
-            .field("negative_overrides_len", &self.negative_overrides.len())
+            .field("habits_len", &self.habit_count())
+            .field(
+                "negative_overrides_len",
+                &self
+                    .families
+                    .iter()
+                    .map(|f| f.negative_overrides.len())
+                    .sum::<usize>(),
+            )
             .field("app_affinity_len", &self.app_affinity.len())
             .field(
                 "consolidated_entities_len",
@@ -261,10 +356,7 @@ impl UserStore {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            habits: HashMap::new(),
-            custom_words: HashMap::new(),
-            reading_trie: Cedar::new(),
-            negative_overrides: HashMap::new(),
+            families: [FamilyHabits::new(), FamilyHabits::new()],
             app_affinity: HashMap::new(),
             user_bigrams: HashMap::new(),
             cleared_before_epoch: 0,
@@ -296,19 +388,21 @@ impl UserStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              CREATE TABLE IF NOT EXISTS user_habits (
+                 family INTEGER NOT NULL DEFAULT 0,
                  reading TEXT NOT NULL,
                  surface TEXT NOT NULL,
                  weight REAL NOT NULL,
                  last_used_secs INTEGER NOT NULL,
                  commit_count INTEGER NOT NULL DEFAULT 1,
-                 PRIMARY KEY (reading, surface)
+                 PRIMARY KEY (family, reading, surface)
              );
              CREATE TABLE IF NOT EXISTS negative_feedback (
+                 family INTEGER NOT NULL DEFAULT 0,
                  reading TEXT NOT NULL,
                  rejected_surface TEXT NOT NULL,
                  preferred_surface TEXT NOT NULL,
                  count INTEGER NOT NULL,
-                 PRIMARY KEY (reading, rejected_surface, preferred_surface)
+                 PRIMARY KEY (family, reading, rejected_surface, preferred_surface)
              );
              CREATE TABLE IF NOT EXISTS app_affinity (
                  app_bundle_id TEXT NOT NULL,
@@ -415,6 +509,7 @@ impl UserStore {
         ] {
             let _ = conn.execute(col, []);
         }
+        Self::migrate_family_schema(&conn)?;
 
         let mut store = Self::new();
         store.load_tables_from_conn(&conn)?;
@@ -428,7 +523,7 @@ impl UserStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         if store.consolidation_schema_ver < ENTITY_CONSOLIDATION_VERSION
-            || (!store.habits.is_empty()
+            || (!store.families.iter().all(|f| f.habits.is_empty())
                 && now_secs.saturating_sub(store.last_consolidation_secs)
                     >= ENTITY_CONSOLIDATION_INTERVAL_SECS)
         {
@@ -443,12 +538,68 @@ impl UserStore {
         Ok(store)
     }
 
+    fn table_has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == column {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Non-destructive upgrade of pre-`HabitFamily` databases: legacy reading-keyed rows become
+    /// `family = 0` (Pinyin) and the primary keys gain the `family` column.
+    fn migrate_family_schema(conn: &Connection) -> rusqlite::Result<()> {
+        if !Self::table_has_column(conn, "user_habits", "family")? {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE user_habits RENAME TO user_habits_legacy;
+                 CREATE TABLE user_habits (
+                     family INTEGER NOT NULL DEFAULT 0,
+                     reading TEXT NOT NULL,
+                     surface TEXT NOT NULL,
+                     weight REAL NOT NULL,
+                     last_used_secs INTEGER NOT NULL,
+                     commit_count INTEGER NOT NULL DEFAULT 1,
+                     PRIMARY KEY (family, reading, surface)
+                 );
+                 INSERT INTO user_habits
+                     (family, reading, surface, weight, last_used_secs, commit_count)
+                 SELECT 0, reading, surface, weight, last_used_secs, commit_count
+                 FROM user_habits_legacy;
+                 DROP TABLE user_habits_legacy;
+                 COMMIT;",
+            )?;
+        }
+        if !Self::table_has_column(conn, "negative_feedback", "family")? {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE negative_feedback RENAME TO negative_feedback_legacy;
+                 CREATE TABLE negative_feedback (
+                     family INTEGER NOT NULL DEFAULT 0,
+                     reading TEXT NOT NULL,
+                     rejected_surface TEXT NOT NULL,
+                     preferred_surface TEXT NOT NULL,
+                     count INTEGER NOT NULL,
+                     PRIMARY KEY (family, reading, rejected_surface, preferred_surface)
+                 );
+                 INSERT INTO negative_feedback
+                     (family, reading, rejected_surface, preferred_surface, count)
+                 SELECT 0, reading, rejected_surface, preferred_surface, count
+                 FROM negative_feedback_legacy;
+                 DROP TABLE negative_feedback_legacy;
+                 COMMIT;",
+            )?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn load_tables_from_conn(&mut self, conn: &Connection) -> rusqlite::Result<()> {
-        self.habits.clear();
-        self.custom_words.clear();
-        self.reading_trie = Cedar::new();
-        self.negative_overrides.clear();
+        self.families = [FamilyHabits::new(), FamilyHabits::new()];
         self.app_affinity.clear();
         self.user_bigrams.clear();
         self.cleared_before_epoch = 0;
@@ -490,35 +641,44 @@ impl UserStore {
 
         {
             let mut stmt = conn.prepare(
-                "SELECT reading, surface, weight, last_used_secs, commit_count FROM user_habits",
+                "SELECT family, reading, surface, weight, last_used_secs, commit_count FROM \
+                 user_habits",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let reading: String = row.get(0)?;
-                let surface: String = row.get(1)?;
-                let weight: f32 = row.get(2)?;
-                let last_used: i64 = row.get(3)?;
-                let count: i64 = row.get(4)?;
+                let Some(family) = HabitFamily::from_db(row.get(0)?) else {
+                    continue;
+                };
+                let reading: String = row.get(1)?;
+                let surface: String = row.get(2)?;
+                let weight: f32 = row.get(3)?;
+                let last_used: i64 = row.get(4)?;
+                let count: i64 = row.get(5)?;
                 let habit = UserHabit {
                     weight,
                     last_used_epoch_secs: u64::try_from(last_used).unwrap_or(0),
                     commit_count: u64::try_from(count).unwrap_or(1),
                 };
-                self.index_custom_phrase(&reading, &surface, weight);
-                self.habits.insert(PairKey(reading, surface), habit);
+                let fam = &mut self.families[family as usize];
+                fam.index_custom_phrase(&reading, &surface, weight);
+                fam.habits.insert(PairKey(reading, surface), habit);
             }
         }
         {
             let mut stmt = conn.prepare(
-                "SELECT reading, rejected_surface, preferred_surface, count FROM negative_feedback",
+                "SELECT family, reading, rejected_surface, preferred_surface, count FROM \
+                 negative_feedback",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let r: String = row.get(0)?;
-                let rej: String = row.get(1)?;
-                let pref: String = row.get(2)?;
-                let c: u32 = row.get(3)?;
-                self.upsert_negative_override_ram(&r, &rej, &pref, c, false);
+                let Some(family) = HabitFamily::from_db(row.get(0)?) else {
+                    continue;
+                };
+                let r: String = row.get(1)?;
+                let rej: String = row.get(2)?;
+                let pref: String = row.get(3)?;
+                let c: u32 = row.get(4)?;
+                self.families[family as usize].upsert_negative_override(&r, &rej, &pref, c, false);
             }
         }
         {
@@ -636,38 +796,12 @@ impl UserStore {
         Ok(())
     }
 
-    fn upsert_negative_override_ram(
-        &mut self,
-        reading: &str,
-        rejected: &str,
-        preferred: &str,
-        value: u32,
-        increment: bool,
-    ) -> u32 {
-        let bucket = self
-            .negative_overrides
-            .entry(reading.to_string())
-            .or_default();
-        if let Some(existing) = bucket
-            .iter_mut()
-            .find(|(rej, pref, _)| rej == rejected && pref == preferred)
-        {
-            if increment {
-                existing.2 = existing.2.saturating_add(value);
-            } else {
-                existing.2 = existing.2.max(value);
-            }
-            existing.2
-        } else {
-            bucket.push((rejected.to_string(), preferred.to_string(), value));
-            value
-        }
-    }
-
     /// Records a positive commit (including custom user-composed phrases!) and persists to `SQLite`
-    /// WAL.
+    /// WAL. The `(reading, surface)` habit is learned in `family` only; the per-App affinity of
+    /// `surface` is shared.
     pub fn record_commit(
         &mut self,
+        family: HabitFamily,
         reading: &str,
         surface: &str,
         app_bundle_id: &str,
@@ -676,8 +810,9 @@ impl UserStore {
         if reading.is_empty() || surface.is_empty() {
             return;
         }
+        let fam = &mut self.families[family as usize];
         let (new_weight, new_count) = if let Some(entry) =
-            self.habits.get_mut(&(reading, surface) as &dyn PairKeyRef)
+            fam.habits.get_mut(&(reading, surface) as &dyn PairKeyRef)
         {
             let decayed = Self::decay_weight(entry.weight, entry.last_used_epoch_secs, now_secs);
             entry.weight = decayed + 1.0;
@@ -685,7 +820,7 @@ impl UserStore {
             entry.commit_count = entry.commit_count.saturating_add(1);
             (entry.weight, entry.commit_count)
         } else {
-            self.habits.insert(
+            fam.habits.insert(
                 PairKey(reading.to_string(), surface.to_string()),
                 UserHabit {
                     weight: 1.0,
@@ -696,7 +831,7 @@ impl UserStore {
             (1.0, 1)
         };
 
-        self.index_custom_phrase(reading, surface, new_weight);
+        fam.index_custom_phrase(reading, surface, new_weight);
 
         let app_count = if app_bundle_id.is_empty() {
             0
@@ -714,14 +849,16 @@ impl UserStore {
 
         if let Some(conn) = &self.conn {
             if let Ok(mut stmt) = conn.prepare_cached(
-                "INSERT INTO user_habits (reading, surface, weight, last_used_secs, commit_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(reading, surface) DO UPDATE SET
+                "INSERT INTO user_habits
+                   (family, reading, surface, weight, last_used_secs, commit_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(family, reading, surface) DO UPDATE SET
                    weight = excluded.weight,
                    last_used_secs = excluded.last_used_secs,
                    commit_count = excluded.commit_count",
             ) {
                 let _ = stmt.execute(params![
+                    family as i64,
                     reading,
                     surface,
                     new_weight,
@@ -743,7 +880,7 @@ impl UserStore {
 
     /// Reverts an accidental auto-commit when the user immediately presses Backspace after Space,
     /// preventing mis-segmented Top-1 commits (`过成中`, `最和是`) from polluting `user_habits`!
-    pub fn revert_commit(&mut self, reading: &str, surface: &str) {
+    pub fn revert_commit(&mut self, family: HabitFamily, reading: &str, surface: &str) {
         if reading.is_empty() || surface.is_empty() {
             return;
         }
@@ -751,7 +888,8 @@ impl UserStore {
         let mut updated_weight = 0.0_f32;
         let mut updated_count = 0_u64;
 
-        if let Some(entry) = self.habits.get_mut(&(reading, surface) as &dyn PairKeyRef) {
+        let fam = &mut self.families[family as usize];
+        if let Some(entry) = fam.habits.get_mut(&(reading, surface) as &dyn PairKeyRef) {
             entry.commit_count = entry.commit_count.saturating_sub(1);
             entry.weight = (entry.weight - 1.0).max(0.0);
             if entry.commit_count == 0 || entry.weight <= 0.05 {
@@ -765,29 +903,32 @@ impl UserStore {
         }
 
         if should_remove {
-            self.habits.remove(&(reading, surface) as &dyn PairKeyRef);
-            if let Some(list) = self.custom_words.get_mut(reading) {
+            fam.habits.remove(&(reading, surface) as &dyn PairKeyRef);
+            if let Some(list) = fam.custom_words.get_mut(reading) {
                 list.retain(|(s, _)| s != surface);
             }
             if let Some(conn) = &self.conn
-                && let Ok(mut stmt) = conn
-                    .prepare_cached("DELETE FROM user_habits WHERE reading = ?1 AND surface = ?2")
+                && let Ok(mut stmt) = conn.prepare_cached(
+                    "DELETE FROM user_habits
+                     WHERE family = ?3 AND reading = ?1 AND surface = ?2",
+                )
             {
-                let _ = stmt.execute(params![reading, surface]);
+                let _ = stmt.execute(params![reading, surface, family as i64]);
             }
         } else {
-            self.index_custom_phrase(reading, surface, updated_weight);
+            fam.index_custom_phrase(reading, surface, updated_weight);
             if let Some(conn) = &self.conn
                 && let Ok(mut stmt) = conn.prepare_cached(
                     "UPDATE user_habits SET weight = ?3, commit_count = ?4
-                     WHERE reading = ?1 AND surface = ?2",
+                     WHERE family = ?5 AND reading = ?1 AND surface = ?2",
                 )
             {
                 let _ = stmt.execute(params![
                     reading,
                     surface,
                     updated_weight,
-                    i64::try_from(updated_count).unwrap_or(1)
+                    i64::try_from(updated_count).unwrap_or(1),
+                    family as i64
                 ]);
             }
         }
@@ -796,27 +937,35 @@ impl UserStore {
     /// Demotes or purges a misrecognized surface from `user_habits` when the user explicitly
     /// corrects it (`old_span -> new_span`), preventing ASR hallucinations or typos from
     /// self-poisoning future Pinyin or Voice context biasing.
-    pub fn demote_or_purge_misrecognition(&mut self, reading: &str, surface: &str) {
+    pub fn demote_or_purge_misrecognition(
+        &mut self,
+        family: HabitFamily,
+        reading: &str,
+        surface: &str,
+    ) {
         if reading.is_empty() || surface.is_empty() {
             return;
         }
-        let should_purge = self
+        let should_purge = self.families[family as usize]
             .habits
             .get(&(reading, surface) as &dyn PairKeyRef)
             .is_some_and(|h| h.commit_count <= 3 || h.weight <= 3.5);
         if should_purge {
-            self.habits.remove(&(reading, surface) as &dyn PairKeyRef);
-            if let Some(list) = self.custom_words.get_mut(reading) {
+            let fam = &mut self.families[family as usize];
+            fam.habits.remove(&(reading, surface) as &dyn PairKeyRef);
+            if let Some(list) = fam.custom_words.get_mut(reading) {
                 list.retain(|(s, _)| s != surface);
             }
             if let Some(conn) = &self.conn
-                && let Ok(mut stmt) = conn
-                    .prepare_cached("DELETE FROM user_habits WHERE reading = ?1 AND surface = ?2")
+                && let Ok(mut stmt) = conn.prepare_cached(
+                    "DELETE FROM user_habits
+                     WHERE family = ?3 AND reading = ?1 AND surface = ?2",
+                )
             {
-                let _ = stmt.execute(params![reading, surface]);
+                let _ = stmt.execute(params![reading, surface, family as i64]);
             }
         } else {
-            self.revert_commit(reading, surface);
+            self.revert_commit(family, reading, surface);
         }
     }
 
@@ -833,7 +982,13 @@ impl UserStore {
     }
 
     /// Records that the user rejected `rejected` and chose `preferred` for `reading`.
-    pub fn record_negative_feedback(&mut self, reading: &str, rejected: &str, preferred: &str) {
+    pub fn record_negative_feedback(
+        &mut self,
+        family: HabitFamily,
+        reading: &str,
+        rejected: &str,
+        preferred: &str,
+    ) {
         if rejected == preferred || reading.is_empty() {
             return;
         }
@@ -843,18 +998,25 @@ impl UserStore {
         if rejected.chars().count() <= 1 && preferred.chars().count() <= 1 {
             return;
         }
-        let updated = self.upsert_negative_override_ram(reading, rejected, preferred, 1, true);
+        let updated = self.families[family as usize]
+            .upsert_negative_override(reading, rejected, preferred, 1, true);
 
         if let Some(conn) = &self.conn
             && let Ok(mut stmt) = conn.prepare_cached(
-                "INSERT INTO negative_feedback (reading, rejected_surface, preferred_surface, \
-                 count)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(reading, rejected_surface, preferred_surface)
+                "INSERT INTO negative_feedback (family, reading, rejected_surface, \
+                 preferred_surface, count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(family, reading, rejected_surface, preferred_surface)
                  DO UPDATE SET count = excluded.count",
             )
         {
-            let _ = stmt.execute(params![reading, rejected, preferred, updated]);
+            let _ = stmt.execute(params![
+                family as i64,
+                reading,
+                rejected,
+                preferred,
+                updated
+            ]);
         }
     }
 
@@ -957,11 +1119,13 @@ impl UserStore {
         Ok(out)
     }
 
-    /// Looks up custom user-coined phrases matching exact `reading` via the `Cedar` trie.
+    /// Looks up `family`'s custom user-coined phrases matching exact `reading` via the `Cedar`
+    /// trie.
     #[must_use]
-    pub fn lookup_custom_phrases(&self, reading: &str) -> &[(String, f32)] {
-        if self.reading_trie.exact_match_search(reading).is_some()
-            && let Some(list) = self.custom_words.get(reading)
+    pub fn lookup_custom_phrases(&self, family: HabitFamily, reading: &str) -> &[(String, f32)] {
+        let fam = &self.families[family as usize];
+        if fam.reading_trie.exact_match_search(reading).is_some()
+            && let Some(list) = fam.custom_words.get(reading)
         {
             return list.as_slice();
         }
@@ -1044,18 +1208,22 @@ impl UserStore {
         None
     }
 
-    /// Computes the dynamic score delta for `(reading, surface)` in `app_bundle_id` at `now_secs`.
+    /// Computes the dynamic score delta for `(reading, surface)` in `app_bundle_id` at `now_secs`:
+    /// `family`'s habit and negative feedback for the pair plus the (shared) per-App affinity of
+    /// `surface`.
     #[must_use]
     pub fn score_boost(
         &self,
+        family: HabitFamily,
         reading: &str,
         surface: &str,
         app_bundle_id: &str,
         now_secs: u64,
     ) -> f32 {
         let mut delta = 0.0;
-        if !self.habits.is_empty()
-            && let Some(habit) = self.habits.get(&(reading, surface) as &dyn PairKeyRef)
+        let fam = &self.families[family as usize];
+        if !fam.habits.is_empty()
+            && let Some(habit) = fam.habits.get(&(reading, surface) as &dyn PairKeyRef)
         {
             let w = Self::decay_weight(habit.weight, habit.last_used_epoch_secs, now_secs);
             if w > 0.05 {
@@ -1076,7 +1244,7 @@ impl UserStore {
             delta += app_bonus;
         }
 
-        if let Some(entries) = self.negative_overrides.get(reading) {
+        if let Some(entries) = fam.negative_overrides.get(reading) {
             for (rej, pref, count) in entries {
                 if !(rej.chars().count() <= 1 && pref.chars().count() <= 1) {
                     // L2 Scene Memory isolation: if the user strongly prefers `rej` inside the
@@ -1120,10 +1288,11 @@ impl UserStore {
     #[must_use]
     pub fn active_personal_entities(
         &self,
+        family: HabitFamily,
         now_secs: u64,
         limit: usize,
     ) -> Vec<(String, String, f32)> {
-        self.matching_personal_entities("", now_secs, limit)
+        self.matching_personal_entities(family, "", now_secs, limit)
     }
 
     /// Substring-filtered variant of [`Self::active_personal_entities`]: when `raw_clean` is
@@ -1132,15 +1301,17 @@ impl UserStore {
     #[must_use]
     pub fn matching_personal_entities(
         &self,
+        family: HabitFamily,
         raw_clean: &str,
         now_secs: u64,
         limit: usize,
     ) -> Vec<(String, String, f32)> {
-        if limit == 0 || self.habits.is_empty() || (!raw_clean.is_empty() && raw_clean.len() < 4) {
+        let habits = &self.families[family as usize].habits;
+        if limit == 0 || habits.is_empty() || (!raw_clean.is_empty() && raw_clean.len() < 4) {
             return Vec::new();
         }
         let mut ranked: Vec<(f32, String, String, f32)> = Vec::new();
-        for (PairKey(reading, surface), habit) in &self.habits {
+        for (PairKey(reading, surface), habit) in habits {
             let char_cnt = surface.chars().count();
             if !(2..=6).contains(&char_cnt)
                 || reading.len() < 4
@@ -1210,11 +1381,13 @@ impl UserStore {
         now_secs: u64,
         limit: usize,
     ) -> Vec<(String, f32)> {
-        if limit == 0 || self.habits.is_empty() {
+        if limit == 0 || self.families.iter().all(|f| f.habits.is_empty()) {
             return Vec::new();
         }
         let mut by_surface: HashMap<&str, f32> = HashMap::new();
-        for (PairKey(_reading, surface), habit) in &self.habits {
+        for (PairKey(_reading, surface), habit) in
+            self.families.iter().flat_map(|f| f.habits.iter())
+        {
             let char_cnt = surface.chars().count();
             if !(2..=24).contains(&char_cnt) {
                 continue;
@@ -1252,7 +1425,9 @@ impl UserStore {
             return Vec::new();
         }
         let mut by_surface: HashMap<&str, f32> = HashMap::new();
-        for (PairKey(_reading, surface), habit) in &self.habits {
+        for (PairKey(_reading, surface), habit) in
+            self.families.iter().flat_map(|f| f.habits.iter())
+        {
             let char_cnt = surface.chars().count();
             if !(2..=12).contains(&char_cnt) {
                 continue;
@@ -1263,7 +1438,7 @@ impl UserStore {
             let lifetime_score = habit.weight.max(habit.commit_count as f32);
             *by_surface.entry(surface.as_str()).or_insert(0.0) += lifetime_score;
         }
-        for entries in self.custom_words.values() {
+        for entries in self.families.iter().flat_map(|f| f.custom_words.values()) {
             for (surface, weight) in entries {
                 let char_cnt = surface.chars().count();
                 if !(2..=12).contains(&char_cnt) {
@@ -1393,7 +1568,7 @@ impl UserStore {
     /// Returns the number of learned `(reading, surface)` habits in RAM.
     #[must_use]
     pub fn habit_count(&self) -> usize {
-        self.habits.len()
+        self.families.iter().map(|f| f.habits.len()).sum()
     }
 
     /// Returns the tombstone watermark (Unix epoch seconds) before which cleared habits and
@@ -1428,10 +1603,7 @@ impl UserStore {
     /// Clears all learned personal word habits, negative feedback overrides, per-app affinities,
     /// and user bigrams while stamping `cleared_before_epoch` to at least `clear_epoch_secs`.
     pub fn clear_all_at(&mut self, clear_epoch_secs: u64) {
-        self.habits.clear();
-        self.custom_words.clear();
-        self.reading_trie = Cedar::new();
-        self.negative_overrides.clear();
+        self.families = [FamilyHabits::new(), FamilyHabits::new()];
         self.app_affinity.clear();
         self.user_bigrams.clear();
         self.consolidated_entities.clear();
@@ -1466,15 +1638,17 @@ impl UserStore {
     }
 
     fn rebuild_custom_phrase_index(&mut self) {
-        self.custom_words.clear();
-        self.reading_trie = Cedar::new();
-        let entries: Vec<(String, String, f32)> = self
-            .habits
-            .iter()
-            .map(|(PairKey(r, s), h)| (r.clone(), s.clone(), h.weight))
-            .collect();
-        for (reading, surface, weight) in entries {
-            self.index_custom_phrase(&reading, &surface, weight);
+        for fam in &mut self.families {
+            fam.custom_words.clear();
+            fam.reading_trie = Cedar::new();
+            let entries: Vec<(String, String, f32)> = fam
+                .habits
+                .iter()
+                .map(|(PairKey(r, s), h)| (r.clone(), s.clone(), h.weight))
+                .collect();
+            for (reading, surface, weight) in entries {
+                fam.index_custom_phrase(&reading, &surface, weight);
+            }
         }
     }
 
@@ -1483,19 +1657,31 @@ impl UserStore {
     #[must_use]
     pub fn export_sync_snapshot(&self) -> UserSyncSnapshot {
         let mut habits: Vec<UserSyncHabit> = self
-            .habits
+            .families
             .iter()
-            .map(|(PairKey(reading, surface), h)| UserSyncHabit {
-                reading: reading.clone(),
-                surface: surface.clone(),
-                weight: h.weight,
-                last_used_secs: h.last_used_epoch_secs,
-                commit_count: h.commit_count,
+            .enumerate()
+            .flat_map(|(idx, fam)| {
+                let family = if idx == HabitFamily::Wubi as usize {
+                    HabitFamily::Wubi
+                } else {
+                    HabitFamily::Pinyin
+                };
+                fam.habits
+                    .iter()
+                    .map(move |(PairKey(reading, surface), h)| UserSyncHabit {
+                        family,
+                        reading: reading.clone(),
+                        surface: surface.clone(),
+                        weight: h.weight,
+                        last_used_secs: h.last_used_epoch_secs,
+                        commit_count: h.commit_count,
+                    })
             })
             .collect();
         habits.sort_by(|a, b| {
-            a.reading
-                .cmp(&b.reading)
+            (a.family as u8)
+                .cmp(&(b.family as u8))
+                .then_with(|| a.reading.cmp(&b.reading))
                 .then_with(|| a.surface.cmp(&b.surface))
         });
 
@@ -1533,21 +1719,31 @@ impl UserStore {
         });
 
         let mut negative_feedback: Vec<UserSyncNegativeFeedback> = self
-            .negative_overrides
+            .families
             .iter()
-            .flat_map(|(r, list)| {
-                list.iter()
-                    .map(move |(rej, pref, count)| UserSyncNegativeFeedback {
-                        reading: r.clone(),
-                        rejected_surface: rej.clone(),
-                        preferred_surface: pref.clone(),
-                        count: *count,
-                    })
+            .enumerate()
+            .flat_map(|(idx, fam)| {
+                let family = if idx == HabitFamily::Wubi as usize {
+                    HabitFamily::Wubi
+                } else {
+                    HabitFamily::Pinyin
+                };
+                fam.negative_overrides.iter().flat_map(move |(r, list)| {
+                    list.iter()
+                        .map(move |(rej, pref, count)| UserSyncNegativeFeedback {
+                            family,
+                            reading: r.clone(),
+                            rejected_surface: rej.clone(),
+                            preferred_surface: pref.clone(),
+                            count: *count,
+                        })
+                })
             })
             .collect();
         negative_feedback.sort_by(|a, b| {
-            a.reading
-                .cmp(&b.reading)
+            (a.family as u8)
+                .cmp(&(b.family as u8))
+                .then_with(|| a.reading.cmp(&b.reading))
                 .then_with(|| a.rejected_surface.cmp(&b.rejected_surface))
                 .then_with(|| a.preferred_surface.cmp(&b.preferred_surface))
         });
@@ -1595,10 +1791,16 @@ impl UserStore {
         let merge_result: rusqlite::Result<()> = (|| {
             if effective_clear > local_cleared_before {
                 self.cleared_before_epoch = effective_clear;
-                let before_len = self.habits.len();
-                self.habits
-                    .retain(|_, habit| habit.last_used_epoch_secs >= effective_clear);
-                if self.habits.len() != before_len {
+                let mut pruned = false;
+                for fam in &mut self.families {
+                    let before_len = fam.habits.len();
+                    fam.habits
+                        .retain(|_, habit| habit.last_used_epoch_secs >= effective_clear);
+                    if fam.habits.len() != before_len {
+                        pruned = true;
+                    }
+                }
+                if pruned {
                     self.rebuild_custom_phrase_index();
                 }
                 self.user_bigrams.retain(|_, list| {
@@ -1625,8 +1827,10 @@ impl UserStore {
                 }
                 let weight = h.weight.clamp(0.0, 20.0);
                 let count = h.commit_count.max(1);
+                let family = h.family;
                 let key = PairKey(h.reading.clone(), h.surface.clone());
-                let merged = match self.habits.get(&key) {
+                let fam = &mut self.families[family as usize];
+                let merged = match fam.habits.get(&key) {
                     Some(existing) => UserHabit {
                         weight: existing.weight.max(weight),
                         last_used_epoch_secs: existing.last_used_epoch_secs.max(h.last_used_secs),
@@ -1638,19 +1842,20 @@ impl UserStore {
                         commit_count: count,
                     },
                 };
-                self.index_custom_phrase(&h.reading, &h.surface, merged.weight);
-                self.habits.insert(key, merged.clone());
+                fam.index_custom_phrase(&h.reading, &h.surface, merged.weight);
+                fam.habits.insert(key, merged.clone());
                 if let Some(conn) = &self.conn {
                     conn.prepare_cached(
-                        "INSERT INTO user_habits (reading, surface, weight, last_used_secs, \
-                         commit_count)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(reading, surface) DO UPDATE SET
+                        "INSERT INTO user_habits (family, reading, surface, weight, \
+                         last_used_secs, commit_count)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(family, reading, surface) DO UPDATE SET
                            weight = MAX(weight, excluded.weight),
                            last_used_secs = MAX(last_used_secs, excluded.last_used_secs),
                            commit_count = MAX(commit_count, excluded.commit_count)",
                     )?
                     .execute(params![
+                        family as i64,
                         h.reading,
                         h.surface,
                         merged.weight,
@@ -1734,7 +1939,8 @@ impl UserStore {
                 {
                     continue;
                 }
-                let merged_count = self.upsert_negative_override_ram(
+                let family = nf.family;
+                let merged_count = self.families[family as usize].upsert_negative_override(
                     &nf.reading,
                     &nf.rejected_surface,
                     &nf.preferred_surface,
@@ -1743,13 +1949,14 @@ impl UserStore {
                 );
                 if let Some(conn) = &self.conn {
                     conn.prepare_cached(
-                        "INSERT INTO negative_feedback (reading, rejected_surface, \
+                        "INSERT INTO negative_feedback (family, reading, rejected_surface, \
                          preferred_surface, count)
-                         VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT(reading, rejected_surface, preferred_surface) DO UPDATE SET
-                           count = MAX(count, excluded.count)",
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(family, reading, rejected_surface, preferred_surface)
+                         DO UPDATE SET count = MAX(count, excluded.count)",
                     )?
                     .execute(params![
+                        family as i64,
                         nf.reading,
                         nf.rejected_surface,
                         nf.preferred_surface,
@@ -1778,7 +1985,7 @@ impl UserStore {
             bigrams_merged,
             app_affinity_merged,
             negative_feedback_merged,
-            total_habits: self.habits.len(),
+            total_habits: self.habit_count(),
         })
     }
 
@@ -1817,17 +2024,6 @@ impl UserStore {
         ]
         .iter()
         .any(|pat| lower.contains(pat))
-    }
-
-    fn index_custom_phrase(&mut self, reading: &str, surface: &str, weight: f32) {
-        let _ = self.reading_trie.update(reading, 1);
-        let list = self.custom_words.entry(reading.to_string()).or_default();
-        if let Some(existing) = list.iter_mut().find(|(s, _)| s == surface) {
-            existing.1 = weight;
-        } else {
-            list.push((surface.to_string(), weight));
-        }
-        list.sort_by(|a, b| b.1.total_cmp(&a.1));
     }
 
     fn decay_weight(weight: f32, last_secs: u64, now_secs: u64) -> f32 {
@@ -1988,7 +2184,11 @@ impl UserStore {
 
         // 1. Collect explicit negative feedback (`preferred_surface` wins, `rejected_surface` is
         //    marked for suppression unless strongly preferred elsewhere).
-        for (reading, pairs) in &self.negative_overrides {
+        for (reading, pairs) in self
+            .families
+            .iter()
+            .flat_map(|f| f.negative_overrides.iter())
+        {
             for (rejected, preferred, count) in pairs {
                 let rej_key = normalize_entity_key(rejected);
                 if !rej_key.is_empty() && rejected != preferred {
@@ -2017,8 +2217,9 @@ impl UserStore {
             }
         }
 
-        // 2. Aggregate learned personal habits (`user_habits`).
-        for (PairKey(reading, surface), habit) in &self.habits {
+        // 2. Aggregate learned personal habits (`user_habits`, both families).
+        for (PairKey(reading, surface), habit) in self.families.iter().flat_map(|f| f.habits.iter())
+        {
             let commits = u32::try_from(habit.commit_count).unwrap_or(u32::MAX);
             record_candidate(
                 &mut acc_by_key,
@@ -2340,14 +2541,15 @@ impl UserStore {
                 (e.reading.clone(), e.canonical.clone(), floor_w)
             })
             .collect();
+        let fam = &mut self.families[HabitFamily::Pinyin as usize];
         for (reading, surface, floor_w) in to_boost {
-            let cur_max = self
+            let cur_max = fam
                 .custom_words
                 .get(&reading)
                 .and_then(|v| v.iter().find(|(s, _)| s == &surface))
                 .map_or(0.0, |(_, w)| *w);
-            if floor_w > cur_max {
-                self.index_custom_phrase(&reading, &surface, floor_w);
+            if cur_max < floor_w {
+                fam.index_custom_phrase(&reading, &surface, floor_w);
             }
         }
     }
@@ -2818,7 +3020,11 @@ impl UserStore {
     #[must_use]
     pub fn negative_feedback_entries(&self) -> Vec<(String, String, String, u32)> {
         let mut out = Vec::new();
-        for (reading, entries) in &self.negative_overrides {
+        for (reading, entries) in self
+            .families
+            .iter()
+            .flat_map(|f| f.negative_overrides.iter())
+        {
             for (rej, pref, count) in entries {
                 out.push((reading.clone(), rej.clone(), pref.clone(), *count));
             }
@@ -3182,18 +3388,38 @@ mod tests {
         {
             let mut store =
                 UserStore::open_sqlite(&db_path).unwrap_or_else(|_| std::process::abort());
-            store.record_commit("wsm", "为什么呢", "com.tencent.xinWeChat", 1_000);
-            store.record_negative_feedback("shishi", "事实", "试试");
-            store.record_negative_feedback("shishi", "事实", "试试");
+            store.record_commit(
+                HabitFamily::Pinyin,
+                "wsm",
+                "为什么呢",
+                "com.tencent.xinWeChat",
+                1_000,
+            );
+            store.record_negative_feedback(HabitFamily::Pinyin, "shishi", "事实", "试试");
+            store.record_negative_feedback(HabitFamily::Pinyin, "shishi", "事实", "试试");
         }
 
         let reloaded = UserStore::open_sqlite(&db_path).unwrap_or_else(|_| std::process::abort());
         assert_eq!(reloaded.habit_count(), 1);
-        assert_eq!(reloaded.lookup_custom_phrases("wsm")[0].0, "为什么呢");
+        assert_eq!(
+            reloaded.lookup_custom_phrases(HabitFamily::Pinyin, "wsm")[0].0,
+            "为什么呢"
+        );
 
-        let preferred_boost =
-            reloaded.score_boost("shishi", "试试", "com.tencent.xinWeChat", 1_050);
-        let rejected_boost = reloaded.score_boost("shishi", "事实", "com.tencent.xinWeChat", 1_050);
+        let preferred_boost = reloaded.score_boost(
+            HabitFamily::Pinyin,
+            "shishi",
+            "试试",
+            "com.tencent.xinWeChat",
+            1_050,
+        );
+        let rejected_boost = reloaded.score_boost(
+            HabitFamily::Pinyin,
+            "shishi",
+            "事实",
+            "com.tencent.xinWeChat",
+            1_050,
+        );
         assert!(preferred_boost - rejected_boost > 3.0);
     }
 
@@ -3205,9 +3431,15 @@ mod tests {
 
         let snapshot = {
             let mut mac = UserStore::open_sqlite(&mac_db).unwrap_or_else(|_| std::process::abort());
-            mac.record_commit("shoujinti", "瘦金体", "com.tencent.xinWeChat", 2_000);
+            mac.record_commit(
+                HabitFamily::Pinyin,
+                "shoujinti",
+                "瘦金体",
+                "com.tencent.xinWeChat",
+                2_000,
+            );
             mac.record_bigram("宋徽宗", "瘦金体", 2_000);
-            mac.record_negative_feedback("yuankai", "圆凯", "颜楷");
+            mac.record_negative_feedback(HabitFamily::Pinyin, "yuankai", "圆凯", "颜楷");
             mac.export_sync_snapshot()
         };
         assert_eq!(snapshot.version, 1);
@@ -3216,7 +3448,13 @@ mod tests {
         assert_eq!(snapshot.negative_feedback.len(), 1);
 
         let mut ios = UserStore::open_sqlite(&ios_db).unwrap_or_else(|_| std::process::abort());
-        ios.record_commit("lanling", "兰亭行楷", "ios.keyboard", 1_500);
+        ios.record_commit(
+            HabitFamily::Pinyin,
+            "lanling",
+            "兰亭行楷",
+            "ios.keyboard",
+            1_500,
+        );
 
         let report1 = ios
             .import_sync_snapshot(snapshot.clone())
@@ -3239,7 +3477,10 @@ mod tests {
             .reload_from_db()
             .unwrap_or_else(|_| std::process::abort());
         assert_eq!(live_kbd.habit_count(), 2);
-        assert_eq!(live_kbd.lookup_custom_phrases("shoujinti")[0].0, "瘦金体");
+        assert_eq!(
+            live_kbd.lookup_custom_phrases(HabitFamily::Pinyin, "shoujinti")[0].0,
+            "瘦金体"
+        );
     }
 
     #[test]
@@ -3250,21 +3491,33 @@ mod tests {
 
         // 1. Both devices start with old habits/bigrams from t = 1_000.
         let mut mac = UserStore::open_sqlite(&mac_db).unwrap_or_else(|_| std::process::abort());
-        mac.record_commit("jiuci", "旧词", "com.apple.Notes", 1_000);
+        mac.record_commit(
+            HabitFamily::Pinyin,
+            "jiuci",
+            "旧词",
+            "com.apple.Notes",
+            1_000,
+        );
         mac.record_bigram("昨天", "旧词", 1_000);
         let stale_mac_snapshot = mac.export_sync_snapshot();
 
         let mut ios = UserStore::open_sqlite(&ios_db).unwrap_or_else(|_| std::process::abort());
-        ios.record_commit("jiuci", "旧词", "ios.keyboard", 1_000);
+        ios.record_commit(HabitFamily::Pinyin, "jiuci", "旧词", "ios.keyboard", 1_000);
         ios.record_bigram("昨天", "旧词", 1_000);
-        ios.record_commit("xinci", "新词", "ios.keyboard", 3_000);
+        ios.record_commit(HabitFamily::Pinyin, "xinci", "新词", "ios.keyboard", 3_000);
         ios.record_bigram("明天", "新词", 3_000);
 
         // 2. Mac clears all habits at t = 2_000, then learns a post-clear habit at t = 2_500.
         mac.clear_all_at(2_000);
         assert_eq!(mac.cleared_before_epoch(), 2_000);
         assert_eq!(mac.habit_count(), 0);
-        mac.record_commit("houxu", "后续词", "com.apple.Notes", 2_500);
+        mac.record_commit(
+            HabitFamily::Pinyin,
+            "houxu",
+            "后续词",
+            "com.apple.Notes",
+            2_500,
+        );
         let cleared_mac_snapshot = mac.export_sync_snapshot();
         assert_eq!(cleared_mac_snapshot.cleared_before_epoch, 2_000);
 
@@ -3275,7 +3528,7 @@ mod tests {
         assert_eq!(stale_res.habits_merged, 0);
         assert_eq!(stale_res.bigrams_merged, 0);
         assert_eq!(mac.habit_count(), 1);
-        assert_eq!(mac.lookup_custom_phrases("jiuci"), []);
+        assert_eq!(mac.lookup_custom_phrases(HabitFamily::Pinyin, "jiuci"), []);
         assert_eq!(mac.bigram_boost("昨天", "旧词"), 0.0);
 
         // 4. iPhone imports Mac's post-clear snapshot: local items < 2_000 are pruned, items >=
@@ -3286,9 +3539,15 @@ mod tests {
         assert_eq!(ios_res.habits_merged, 1);
         assert_eq!(ios.cleared_before_epoch(), 2_000);
         assert_eq!(ios.habit_count(), 2);
-        assert_eq!(ios.lookup_custom_phrases("jiuci"), []);
-        assert_eq!(ios.lookup_custom_phrases("xinci")[0].0, "新词");
-        assert_eq!(ios.lookup_custom_phrases("houxu")[0].0, "后续词");
+        assert_eq!(ios.lookup_custom_phrases(HabitFamily::Pinyin, "jiuci"), []);
+        assert_eq!(
+            ios.lookup_custom_phrases(HabitFamily::Pinyin, "xinci")[0].0,
+            "新词"
+        );
+        assert_eq!(
+            ios.lookup_custom_phrases(HabitFamily::Pinyin, "houxu")[0].0,
+            "后续词"
+        );
         assert_eq!(ios.bigram_boost("昨天", "旧词"), 0.0);
         assert!(ios.bigram_boost("明天", "新词") > 0.0);
 
@@ -3303,7 +3562,10 @@ mod tests {
             .unwrap_or_else(|_| std::process::abort());
         assert_eq!(after_reopen.habits_merged, 0);
         assert_eq!(after_reopen.bigrams_merged, 0);
-        assert_eq!(reopened_ios.lookup_custom_phrases("jiuci"), []);
+        assert_eq!(
+            reopened_ios.lookup_custom_phrases(HabitFamily::Pinyin, "jiuci"),
+            []
+        );
     }
 
     #[test]
@@ -3358,6 +3620,7 @@ mod tests {
         assert_eq!(snapshot.habits.len(), 0);
 
         snapshot.habits.push(UserSyncHabit {
+            family: HabitFamily::Pinyin,
             reading: "chime".to_string(),
             surface: "清鸣".to_string(),
             weight: 2.5,
@@ -3370,7 +3633,10 @@ mod tests {
             .import_sync_snapshot(snapshot)
             .unwrap_or_else(|_| std::process::abort());
         assert_eq!(report.habits_merged, 1);
-        assert_eq!(store.lookup_custom_phrases("chime")[0].0, "清鸣");
+        assert_eq!(
+            store.lookup_custom_phrases(HabitFamily::Pinyin, "chime")[0].0,
+            "清鸣"
+        );
 
         // `clear_all()` stamps a non-zero current epoch watermark.
         store.clear_all();
@@ -3491,7 +3757,7 @@ mod tests {
         // Keyboard custom phrase index automatically gets high-confidence CJK personal entities.
         assert!(
             store
-                .lookup_custom_phrases("chengxujun")
+                .lookup_custom_phrases(HabitFamily::Pinyin, "chengxujun")
                 .iter()
                 .any(|(s, _)| s == "程序君")
         );
@@ -3576,5 +3842,148 @@ mod tests {
         );
         assert!(store.delete_personal_confusion("哭得"));
         assert!(store.personal_confusions().is_empty());
+    }
+
+    #[test]
+    fn test_wubi_and_pinyin_habits_never_cross() {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+        let db_path = dir.path().join("user_store_family.db");
+        // `ji`: Wubi code of 晃, Pinyin reading of 及. No app id, so only the habit term counts
+        // (per-App affinity is surface-keyed and shared on purpose).
+        let boost = |s: &UserStore, f: HabitFamily, surface: &str| {
+            s.score_boost(f, "ji", surface, "", 1_000)
+        };
+        {
+            let mut store =
+                UserStore::open_sqlite(&db_path).unwrap_or_else(|_| std::process::abort());
+            store.record_commit(HabitFamily::Wubi, "ji", "晃", "", 1_000);
+            let wubi_huang = boost(&store, HabitFamily::Wubi, "晃");
+            assert!(wubi_huang > 1.0);
+            assert!(boost(&store, HabitFamily::Pinyin, "晃").abs() < f32::EPSILON);
+            assert_eq!(store.lookup_custom_phrases(HabitFamily::Pinyin, "ji"), &[]);
+            assert_eq!(
+                store.lookup_custom_phrases(HabitFamily::Wubi, "ji")[0].0,
+                "晃"
+            );
+
+            store.record_commit(HabitFamily::Pinyin, "ji", "及", "", 1_000);
+            assert!(boost(&store, HabitFamily::Pinyin, "及") > 1.0);
+            assert!(boost(&store, HabitFamily::Wubi, "及").abs() < f32::EPSILON);
+            assert!((boost(&store, HabitFamily::Wubi, "晃") - wubi_huang).abs() < f32::EPSILON);
+            assert_eq!(
+                store.lookup_custom_phrases(HabitFamily::Wubi, "ji").len(),
+                1
+            );
+
+            // A revert in one family leaves the other alone.
+            store.revert_commit(HabitFamily::Pinyin, "ji", "晃");
+            assert!((boost(&store, HabitFamily::Wubi, "晃") - wubi_huang).abs() < f32::EPSILON);
+            assert_eq!(store.habit_count(), 2);
+        }
+
+        // The family survives a restart.
+        let reloaded = UserStore::open_sqlite(&db_path).unwrap_or_else(|_| std::process::abort());
+        assert_eq!(reloaded.habit_count(), 2);
+        assert!(boost(&reloaded, HabitFamily::Pinyin, "晃").abs() < f32::EPSILON);
+        assert!(boost(&reloaded, HabitFamily::Wubi, "及").abs() < f32::EPSILON);
+        assert_eq!(
+            reloaded.lookup_custom_phrases(HabitFamily::Wubi, "ji")[0].0,
+            "晃"
+        );
+        assert_eq!(
+            reloaded.lookup_custom_phrases(HabitFamily::Pinyin, "ji")[0].0,
+            "及"
+        );
+
+        // Sync snapshots carry the family so cross-device merges keep them separate.
+        let snapshot = reloaded.export_sync_snapshot();
+        assert_eq!(snapshot.habits.len(), 2);
+        assert_eq!(
+            snapshot
+                .habits
+                .iter()
+                .filter(|h| h.family == HabitFamily::Wubi)
+                .count(),
+            1
+        );
+        let mut peer = UserStore::new();
+        peer.import_sync_snapshot(snapshot)
+            .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(
+            peer.lookup_custom_phrases(HabitFamily::Wubi, "ji")[0].0,
+            "晃"
+        );
+        assert_eq!(
+            peer.lookup_custom_phrases(HabitFamily::Pinyin, "ji")[0].0,
+            "及"
+        );
+    }
+
+    #[test]
+    fn test_personal_entities_match_within_one_family() {
+        let mut store = UserStore::new();
+        store.record_commit(HabitFamily::Pinyin, "xiaoming", "晓明", "", 1_000);
+        store.record_commit(HabitFamily::Wubi, "jtjq", "晓明", "", 1_000);
+        let readings = |f: HabitFamily, raw: &str| {
+            store
+                .matching_personal_entities(f, raw, 1_000, 8)
+                .into_iter()
+                .map(|(r, _, _)| r)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(readings(HabitFamily::Pinyin, "xiaomingde"), ["xiaoming"]);
+        assert_eq!(
+            readings(HabitFamily::Pinyin, "jtjqrr"),
+            Vec::<String>::new()
+        );
+        assert_eq!(readings(HabitFamily::Wubi, "jtjqrr"), ["jtjq"]);
+        assert_eq!(
+            readings(HabitFamily::Wubi, "xiaomingde"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            store
+                .active_personal_entities(HabitFamily::Wubi, 1_000, 8)
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_legacy_family_schema_migrates_to_pinyin() {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+        let db_path = dir.path().join("legacy_family.db");
+        {
+            let conn = Connection::open(&db_path).unwrap_or_else(|_| std::process::abort());
+            conn.execute_batch(
+                "CREATE TABLE user_habits (
+                     reading TEXT NOT NULL, surface TEXT NOT NULL, weight REAL NOT NULL,
+                     last_used_secs INTEGER NOT NULL, commit_count INTEGER NOT NULL DEFAULT 1,
+                     PRIMARY KEY (reading, surface)
+                 );
+                 CREATE TABLE negative_feedback (
+                     reading TEXT NOT NULL, rejected_surface TEXT NOT NULL,
+                     preferred_surface TEXT NOT NULL, count INTEGER NOT NULL,
+                     PRIMARY KEY (reading, rejected_surface, preferred_surface)
+                 );
+                 INSERT INTO user_habits VALUES ('ji', '及', 2.0, 1000, 2);
+                 INSERT INTO negative_feedback VALUES ('ji', '几', '及', 1);",
+            )
+            .unwrap_or_else(|_| std::process::abort());
+        }
+        let store = UserStore::open_sqlite(&db_path).unwrap_or_else(|_| std::process::abort());
+        assert_eq!(store.habit_count(), 1);
+        assert!(store.score_boost(HabitFamily::Pinyin, "ji", "及", "", 1_000) > 1.0);
+        assert!(
+            store
+                .score_boost(HabitFamily::Wubi, "ji", "及", "", 1_000)
+                .abs()
+                < f32::EPSILON
+        );
+        assert_eq!(
+            store.lookup_custom_phrases(HabitFamily::Pinyin, "ji")[0].0,
+            "及"
+        );
+        assert_eq!(store.lookup_custom_phrases(HabitFamily::Wubi, "ji"), []);
     }
 }

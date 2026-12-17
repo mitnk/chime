@@ -339,10 +339,20 @@ impl ChimeEngine {
             );
         } else {
             if let Some(reading) = derive_entity_reading(&repaired_new) {
-                self.user_store
-                    .record_commit(&reading, &repaired_new, &app_id, now_secs);
-                self.user_store
-                    .record_commit(&reading, &repaired_new, &app_id, now_secs);
+                self.user_store.record_commit(
+                    chime_lexicon::HabitFamily::Pinyin,
+                    &reading,
+                    &repaired_new,
+                    &app_id,
+                    now_secs,
+                );
+                self.user_store.record_commit(
+                    chime_lexicon::HabitFamily::Pinyin,
+                    &reading,
+                    &repaired_new,
+                    &app_id,
+                    now_secs,
+                );
             }
             let _ = self.promote_live_entity(&repaired_new);
             let _ = self.user_store.upsert_personal_confusion(
@@ -440,23 +450,40 @@ impl ChimeEngine {
             && old_span != new_span
             && let Some(old_reading) = derive_entity_reading(&old_span)
         {
-            self.user_store
-                .demote_or_purge_misrecognition(&old_reading, &old_span);
+            self.user_store.demote_or_purge_misrecognition(
+                chime_lexicon::HabitFamily::Pinyin,
+                &old_reading,
+                &old_span,
+            );
         }
         // Direct user correction receives a 2x initial boost so it immediately surfaces in
         // `active_personal_entities` on the very next utterance, and records a cross-modal
         // preference (`old_span -> new_span`) in `user_store` when both spans are concise.
-        self.user_store
-            .record_commit(&reading, &new_span, &app_id, now_epoch_secs);
-        self.user_store
-            .record_commit(&reading, &new_span, &app_id, now_epoch_secs);
+        self.user_store.record_commit(
+            chime_lexicon::HabitFamily::Pinyin,
+            &reading,
+            &new_span,
+            &app_id,
+            now_epoch_secs,
+        );
+        self.user_store.record_commit(
+            chime_lexicon::HabitFamily::Pinyin,
+            &reading,
+            &new_span,
+            &app_id,
+            now_epoch_secs,
+        );
         if !old_span.is_empty()
             && old_span != new_span
             && old_span.chars().count() <= 8
             && new_span.chars().count() <= 8
         {
-            self.user_store
-                .record_negative_feedback(&reading, &old_span, &new_span);
+            self.user_store.record_negative_feedback(
+                chime_lexicon::HabitFamily::Pinyin,
+                &reading,
+                &old_span,
+                &new_span,
+            );
         }
         if !old_span.is_empty() && old_span != new_span {
             let _ = self.user_store.upsert_personal_confusion(

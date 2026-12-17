@@ -206,8 +206,8 @@ pub unsafe extern "C" fn chime_reset_session(engine: *mut ChimeEngineHandle, ses
     }
 }
 
-/// Clears active preedit on `IMKInputController.commitComposition` without wiping post-commit
-/// `ghost_suggestion` (`⇥ 联想`)!
+/// Commits the literal typed buffer (e.g. `ssh`) on `IMKInputController.commitComposition` /
+/// `deactivateServer`; when idle, preserves post-commit `ghost_suggestion` (`⇥ 联想`).
 ///
 /// # Safety
 ///

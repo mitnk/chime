@@ -1,0 +1,15 @@
+[package]
+name = "chime-wubi"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wubi (五笔字形) code-table primitives: key <-> SyllableId mapping and code normalisation"
+
+[lints]
+workspace = true
+
+[dependencies]
+chime-phonetics = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }

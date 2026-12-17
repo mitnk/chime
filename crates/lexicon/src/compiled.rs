@@ -165,7 +165,10 @@ impl CompiledDict {
     }
 
     fn build_range_indices(&mut self) {
-        const MAX_SYL_BUCKETS: usize = 420;
+        // Pinyin syllables occupy `0..~420`; Wubi keys occupy `1024..1048`
+        // (`chime_wubi::WUBI_ID_BASE..WUBI_ID_LIMIT`). One range slot per `u16` label below the
+        // Wubi limit keeps every lookup O(1) instead of falling back to a full group scan.
+        const MAX_SYL_BUCKETS: usize = chime_wubi::WUBI_ID_LIMIT as usize;
         let mut ranges = vec![(0usize, 0usize); MAX_SYL_BUCKETS];
         let buf = self.backing.as_ref();
         for (s_id, slot) in ranges.iter_mut().enumerate() {

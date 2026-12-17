@@ -3,6 +3,16 @@ RELEASE_DIR := $(DIST_DIR)/releases
 PACKS_BUILD_DIR := $(DIST_DIR)/packs
 APP_BUNDLE := $(DIST_DIR)/Chime.app
 CORE_DICT := $(DIST_DIR)/core.imedict
+WUBI_TABLE ?= $(CURDIR)/data/wubi86/wubi86.dict.yaml
+JIEBA_URL ?= https://raw.githubusercontent.com/messense/jieba-rs/v0.7.4/src/data/dict.txt
+JIEBA_LOCAL := $(DIST_DIR)/jieba_dict.txt
+WUBI_DICT := $(DIST_DIR)/wubi86.imedict
+# Extra cargo flags for the CLI (e.g. `--no-default-features` on hosts without the Metal toolchain).
+CHIME_CLI_FLAGS ?=
+# Set (only) by the local dev/self-test targets below. Official bundles leave it empty, so a
+# missing neural model stays FATAL. The Wubi 86 table is always bundled on this branch together
+# with its LGPL license, AUTHORS and corresponding source.
+DEV_BUNDLE ?=
 NGRAMS_TSV := $(DIST_DIR)/ngrams.tsv
 MULTI_LEX_TSV := $(DIST_DIR)/multi_lexicon.tsv
 CLASSICS_CORE_LEX := $(DIST_DIR)/classics_core_lexicon.tsv
@@ -52,7 +62,7 @@ else \
 fi
 endef
 
-.PHONY: build test lint fmt check-fast gate gate-fast release-gate replay-gate freeze-golden-voice verify-manifest swift-test build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k bench-personal train-personal-lora swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean
+.PHONY: local-pkg install-macos-dev macos-dev-bundle macos-bundle-assemble build-core-dict-quick build test lint fmt check-fast gate gate-fast release-gate replay-gate wubi-bench wubi-pin-bench build-wubi-dict install-wubi-dict freeze-golden-voice verify-manifest swift-test build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k bench-personal train-personal-lora swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean
 
 build:
 	@cargo build --workspace --all-targets
@@ -106,6 +116,21 @@ build-classics-corpus:
 			python -I tools/build_classics_corpus.py --dist-dir "$(DIST_DIR)"; \
 	fi
 
+# Fast, dependency-free Pinyin base dictionary for local testing: jieba word list + built-in
+# grammar, no `uv`/torch/transformers and no neural model. Enough for the full-pinyin fallback
+# track; `build-core-dict` remains the official, calibrated pipeline.
+build-core-dict-quick:
+	@mkdir -p "$(DIST_DIR)"
+	@if [ ! -f "$(JIEBA_LOCAL)" ]; then \
+		if [ -n "$(JIEBA_DICT)" ] && [ -f "$(JIEBA_DICT)" ]; then \
+			cp "$(JIEBA_DICT)" "$(JIEBA_LOCAL)"; \
+		else \
+			echo "Downloading jieba dictionary -> $(JIEBA_LOCAL)"; \
+			curl -fsSL -o "$(JIEBA_LOCAL)" "$(JIEBA_URL)" || { echo "download failed; pass JIEBA_DICT=/path/to/dict.txt"; exit 1; }; \
+		fi; \
+	fi
+	@cargo run --release -p chime-cli $(CHIME_CLI_FLAGS) -- dict-build-base --jieba-dict "$(JIEBA_LOCAL)" -o "$(CORE_DICT)" --min-freq 25
+
 build-core-dict: build-models build-classics-corpus
 	@mkdir -p "$(DIST_DIR)"
 	@if [ ! -f "$(MULTI_LEX_TSV)" ] || [ tools/calibrate_modern_lexicon.py -nt "$(MULTI_LEX_TSV)" ] || [ crates/lexicon/data/polyphones.yaml -nt "$(MULTI_LEX_TSV)" ]; then \
@@ -150,6 +175,20 @@ build-voice-pack:
 eval: build-core-dict
 	@cargo run --release -p chime-cli -- eval --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)"
 
+# Compile a Rime Wubi 86 table (e.g. from `rime/rime-wubi`) into `dist/wubi86.imedict`.
+# The Wubi table is data, not model weights: no training is involved.
+build-wubi-dict:
+	@test -f "$(WUBI_TABLE)" || { echo "Missing WUBI_TABLE=$(WUBI_TABLE) (point it at a rime-wubi wubi86.dict.yaml)"; exit 1; }
+	@mkdir -p "$(DIST_DIR)"
+	@cargo run --release -p chime-cli $(CHIME_CLI_FLAGS) -- dict-compile "$(WUBI_TABLE)" -o "$(WUBI_DICT)"
+	@ls -lh "$(WUBI_DICT)"
+
+# Install the compiled Wubi table where `ChimeEngine::reload_assets` auto-mounts it.
+install-wubi-dict: build-wubi-dict
+	@mkdir -p "$(HOME)/Library/Application Support/Chime/dicts"
+	@cp "$(WUBI_DICT)" "$(HOME)/Library/Application Support/Chime/dicts/wubi86.imedict"
+	@echo "Installed wubi86.imedict; choose 五笔 86 / 五笔 86 + 拼音回退 in Settings."
+
 bench-dev: build-core-dict
 	@cargo run --release -p chime-cli -- bench --route-a --beam-width 8 benchmarks/dev_suite.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev"
 
@@ -172,11 +211,38 @@ train-personal-lora:
 
 bench: bench-dev bench-test
 
+# Wubi smoke benchmark against the layered core.imedict + wubi86.imedict mount
+# (identical to how ChimeEngine mounts `~/Library/Application Support/Chime/dicts/`).
+wubi-bench: build-wubi-dict
+	@test -f "$(CORE_DICT)" || { echo "Missing $(CORE_DICT); run 'make build-core-dict' first"; exit 1; }
+	@cargo run --release -p chime-cli $(CHIME_CLI_FLAGS) -- bench benchmarks/wubi_smoke.tsv --dict "$(CORE_DICT)" --wubi-dict "$(WUBI_DICT)"
+
+# Wubi Pin Invariant: the first |P| candidates of every row must equal the code's pinned table
+# entries, in order (docs/design-on-wubi-fixed-position.md §7.4). Must stay at 100%.
+# Regenerate the TSV with `python3 tools/wubi_pin_bench.py gen`.
+WUBI_PIN_DUMP := /tmp/chime-wubi-pin.jsonl
+wubi-pin-bench: build-wubi-dict
+	@test -f "$(CORE_DICT)" || { echo "Missing $(CORE_DICT); run 'make build-core-dict' first"; exit 1; }
+	@cargo run --release -p chime-cli $(CHIME_CLI_FLAGS) -- bench benchmarks/wubi_pin.tsv --dict "$(CORE_DICT)" --wubi-dict "$(WUBI_DICT)" --dump-cands "$(WUBI_PIN_DUMP)" > /dev/null
+	@python3 tools/wubi_pin_bench.py check --dump "$(WUBI_PIN_DUMP)"
+
 swift-build:
+	@case "$$(xcode-select -p 2>/dev/null)" in \
+		*Xcode*.app/Contents/Developer) ;; \
+		*) echo "ERROR: full Xcode required (SwiftUI macro plugins are not in Command Line Tools)."; \
+		   echo "       sudo xcode-select -s /Applications/Xcode.app/Contents/Developer"; exit 1;; \
+	esac
+	@xcrun --sdk macosx metal --version >/dev/null 2>&1 || { \
+		echo "ERROR: Metal toolchain missing. Run: xcodebuild -downloadComponent MetalToolchain"; exit 1; }
 	@MACOSX_DEPLOYMENT_TARGET=14.0 RUSTFLAGS="--remap-path-prefix=$(HOME)=~" cargo build --release -p chime-ffi
 	@cd macos && MACOSX_DEPLOYMENT_TARGET=14.0 swift build -c release -Xlinker -L$(CARGO_TARGET_DIR)/release -Xlinker -w
 
-macos-bundle: build-core-dict build-icons swift-build
+macos-bundle: build-core-dict build-icons build-wubi-dict swift-build macos-bundle-assemble
+
+# Assemble + sign the .app from already-built assets (no prerequisite chain). Strict by default:
+# with DEV_BUNDLE=1 a missing neural model is tolerated (Stage-1-only local builds). The Wubi 86
+# table, root NOTICE and Contents/Resources/Licenses/ are always bundled on this branch.
+macos-bundle-assemble:
 	@rm -rf "$(APP_BUNDLE)"
 	@mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources"
 	@cp macos/.build/release/ChimeIME "$(APP_BUNDLE)/Contents/MacOS/Chime"
@@ -188,9 +254,24 @@ macos-bundle: build-core-dict build-icons swift-build
 	@cp "$(APP_ICON_ICNS)" "$(APP_BUNDLE)/Contents/Resources/AppIcon.icns"
 	@cp "$(CORE_DICT)" "$(APP_BUNDLE)/Contents/Resources/core.imedict"
 	@cp macos/Resources/vad_causal_mel_fp16.safetensors "$(APP_BUNDLE)/Contents/Resources/vad_causal_mel_fp16.safetensors"
-	@cp -R "$(BASE_NEURAL_DIR)" "$(APP_BUNDLE)/Contents/Resources/neural"
-	@printf '{"version":"%s"}\n' "$(BASE_MODEL_VERSION)" > "$(APP_BUNDLE)/Contents/Resources/neural/version.json"
+	@if [ -d "$(BASE_NEURAL_DIR)" ]; then \
+		cp -R "$(BASE_NEURAL_DIR)" "$(APP_BUNDLE)/Contents/Resources/neural"; \
+		printf '{"version":"%s"}\n' "$(BASE_MODEL_VERSION)" > "$(APP_BUNDLE)/Contents/Resources/neural/version.json"; \
+	elif [ -n "$(DEV_BUNDLE)" ]; then \
+		echo "Notice: $(BASE_NEURAL_DIR) not found; bundling Stage-1 only (no neural reranker)"; \
+	else \
+		echo "FATAL: $(BASE_NEURAL_DIR) missing (official bundles ship the base neural model)"; exit 1; \
+	fi
+	@test -f "$(WUBI_DICT)" || { echo "FATAL: missing $(WUBI_DICT) (run 'make build-wubi-dict')"; exit 1; }
+	@cp "$(WUBI_DICT)" "$(APP_BUNDLE)/Contents/Resources/wubi86.imedict"
+	@echo "Bundled $(WUBI_DICT) (Wubi 86 code table)"
 	@cp NOTICE "$(APP_BUNDLE)/Contents/Resources/NOTICE"
+	@mkdir -p "$(APP_BUNDLE)/Contents/Resources/Licenses"
+	@cp LICENSE-MIT LICENSE-APACHE "$(APP_BUNDLE)/Contents/Resources/Licenses/"
+	@cp data/wubi86/LICENSE "$(APP_BUNDLE)/Contents/Resources/Licenses/LICENSE-Wubi86-LGPL-3.0"
+	@cp data/wubi86/AUTHORS "$(APP_BUNDLE)/Contents/Resources/Licenses/AUTHORS-Wubi86"
+	@cp data/wubi86/NOTICE.md "$(APP_BUNDLE)/Contents/Resources/Licenses/NOTICE-Wubi86.md"
+	@cp "$(WUBI_TABLE)" "$(APP_BUNDLE)/Contents/Resources/Licenses/wubi86.dict.yaml"
 	@find "$(APP_BUNDLE)" -name '._*' -delete
 	@chmod -R u+rwX,go+rX "$(APP_BUNDLE)"
 	@xattr -cr "$(APP_BUNDLE)"
@@ -306,6 +387,35 @@ define write-releases-manifest
 	@python3 -c 'import hashlib, json, pathlib; mp = pathlib.Path("site/releases-manifest.json"); prev = json.loads(mp.read_text()) if mp.is_file() else {}; sums = dict(reversed(ln.split()) for ln in pathlib.Path("$(RELEASE_DIR)/SHA256SUMS.txt").read_text().splitlines() if ln.strip()); ln = "Chime-app-v$(VERSION)-macos-arm64.zip"; lp = pathlib.Path("$(RELEASE_DIR)") / ln; bn = "chime-base-model-v$(BASE_MODEL_VERSION).zip"; bp = pathlib.Path("$(RELEASE_DIR)") / bn; vn = "chime-voice-$(VOICE_PACK_ID).zip"; vp = pathlib.Path("$(RELEASE_DIR)") / vn; vpn = "chime-voice-$(VOICE_PRO_PACK_ID).zip"; vpp = pathlib.Path("$(RELEASE_DIR)") / vpn; etn = "$(VOICE_EDIT_TAGGER_ZIP)"; etp = pathlib.Path("$(RELEASE_DIR)") / etn; rln = "$(REWRITE_LORA_ZIP)"; rlp = pathlib.Path("$(RELEASE_DIR)") / rln; voice_bump = "$(VOICE_MODEL_VERSION)" == "$(VERSION)"; voice_pro_bump = "$(VOICE_PRO_MODEL_VERSION)" == "$(VERSION)"; edit_tagger_bump = "$(VOICE_EDIT_TAGGER_VERSION)" == "$(VERSION)"; rewrite_lora_bump = "$(REWRITE_LORA_VERSION)" == "$(VERSION)"; out = {"version": "$(VERSION)", "app_zip_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{ln}", "app_zip_sha256": sums[ln], "app_zip_bytes": lp.stat().st_size, "base_model_version": "$(BASE_MODEL_VERSION)", "base_model_url": f"https://github.com/tyrchen/chime/releases/download/$(BASE_MODEL_RELEASE_TAG)/{bn}", "base_model_sha256": sums.get(bn, prev.get("base_model_sha256", "")), "base_model_bytes": bp.stat().st_size if bp.is_file() else prev.get("base_model_bytes", 0), "packs_version": "$(PACKS_VERSION)", "packs_release_tag": "$(PACKS_RELEASE_TAG)", "pkg_sha256": sums["Chime-macos-arm64.pkg"], "zip_sha256": sums["Chime-macos-arm64.zip"], "classics_sha256": sums["classics-poetry.imepack.zip"], "tech_sha256": sums["tech-developer.imepack.zip"], "voice_model_version": "$(VOICE_MODEL_VERSION)" if (voice_bump and vp.is_file()) else prev.get("voice_model_version", "$(VOICE_MODEL_VERSION)")}; (out.update({"voice_pack_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{vn}", "voice_pack_sha256": sums.get(vn, hashlib.sha256(vp.read_bytes()).hexdigest()), "voice_pack_bytes": vp.stat().st_size}) if (voice_bump and vp.is_file()) else [out.__setitem__(k, prev[k]) for k in ("voice_pack_url", "voice_pack_sha256", "voice_pack_bytes") if k in prev]); (out.update({"voice_pro_model_version": "$(VOICE_PRO_MODEL_VERSION)", "voice_pro_pack_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{vpn}", "voice_pro_pack_sha256": sums.get(vpn, hashlib.sha256(vpp.read_bytes()).hexdigest()), "voice_pro_pack_bytes": vpp.stat().st_size}) if (voice_pro_bump and vpp.is_file()) else [out.__setitem__(k, prev[k]) for k in ("voice_pro_model_version", "voice_pro_pack_url", "voice_pro_pack_sha256", "voice_pro_pack_bytes") if k in prev]); (out.update({"voice_edit_tagger_version": "$(VOICE_EDIT_TAGGER_VERSION)", "voice_edit_tagger_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{etn}", "voice_edit_tagger_sha256": sums.get(etn, hashlib.sha256(etp.read_bytes()).hexdigest()), "voice_edit_tagger_bytes": etp.stat().st_size}) if (edit_tagger_bump and etp.is_file()) else [out.__setitem__(k, prev[k]) for k in ("voice_edit_tagger_version", "voice_edit_tagger_url", "voice_edit_tagger_sha256", "voice_edit_tagger_bytes") if k in prev]); [out.__setitem__(k, prev[k]) for k in ("micro_model_version", "micro_pack_url", "micro_pack_sha256", "micro_pack_bytes") if k in prev]; (out.update({"rewrite_lora_version": "$(REWRITE_LORA_VERSION)", "rewrite_lora_url": f"https://github.com/tyrchen/chime/releases/download/v$(VERSION)/{rln}", "rewrite_lora_sha256": sums.get(rln, hashlib.sha256(rlp.read_bytes()).hexdigest()), "rewrite_lora_bytes": rlp.stat().st_size}) if (rewrite_lora_bump and rlp.is_file()) else [out.__setitem__(k, prev[k]) for k in ("rewrite_lora_version", "rewrite_lora_url", "rewrite_lora_sha256", "rewrite_lora_bytes") if k in prev]); [out.__setitem__(k, prev[k]) for k in ("voice_pro_lora_version", "voice_pro_lora_url", "voice_pro_lora_sha256", "voice_pro_lora_bytes", "voice_pro_a8e4d4_lora_version", "voice_pro_a8e4d4_lora_url", "voice_pro_a8e4d4_lora_sha256", "voice_pro_a8e4d4_lora_bytes") if k in prev]; mp.write_text(json.dumps(out, indent=2) + "\n")'
 endef
 
+# Lightweight local build: Xcode + Metal, but no `uv`/torch model distillation and no neural
+# weights. Produces a Stage-1 app with the Wubi table bundled, which is all the Wubi switch needs.
+macos-dev-bundle: DEV_BUNDLE := 1
+macos-dev-bundle: swift-build build-core-dict-quick build-icons build-wubi-dict macos-bundle-assemble
+
+# Install the lightweight Wubi-capable app into ~/Library/Input Methods (no sudo).
+install-macos-dev: macos-dev-bundle
+	@mkdir -p "$(HOME)/Library/Input Methods"
+	@rm -rf "$(HOME)/Library/Input Methods/Chime.app.new" "$(HOME)/Library/Input Methods/Chime.app.old"
+	@COPYFILE_DISABLE=1 /usr/bin/ditto --norsrc --noextattr "$(APP_BUNDLE)" "$(HOME)/Library/Input Methods/Chime.app.new"
+	@if [ -d "$(HOME)/Library/Input Methods/Chime.app" ]; then mv "$(HOME)/Library/Input Methods/Chime.app" "$(HOME)/Library/Input Methods/Chime.app.old"; fi
+	@mv "$(HOME)/Library/Input Methods/Chime.app.new" "$(HOME)/Library/Input Methods/Chime.app"
+	@rm -rf "$(HOME)/Library/Input Methods/Chime.app.old"
+	@-"$(LSREGISTER)" -f -R -trusted "$(HOME)/Library/Input Methods/Chime.app"
+	@-pkill -x Chime 2>/dev/null || true
+	@sleep 0.4
+	@/usr/bin/open -g -a "$(HOME)/Library/Input Methods/Chime.app"
+	@echo "Installed Chime v$(VERSION) (Wubi-capable, Stage-1) at ~/Library/Input Methods/Chime.app"
+	@echo "Settings (⌘,) -> 输入方案 -> 五笔 86 + 拼音回退"
+
+# Local, unsigned .pkg for self-testing on a machine with Xcode 26 + Metal toolchain.
+# Unlike `release-artifacts` it does not build/download the neural model archive or the
+# official .imepack cartridges. It bundles the Wubi table, NOTICE and Licenses/.
+local-pkg: macos-dev-bundle
+	@mkdir -p "$(RELEASE_DIR)"
+	$(call build-installer-pkg,)
+	@echo "Local unsigned package: $(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.pkg"
+	@echo "Install with: sudo installer -pkg \"$(RELEASE_DIR)/Chime-v$(VERSION)-macos-arm64.pkg\" -target /"
+
 release-artifacts: macos-lite-bundle build-base-model-archive build-public-packs
 	$(call build-installer-pkg,$(if $(INSTALLER_SIGN_IDENTITY),--sign "$(INSTALLER_SIGN_IDENTITY)",))
 	@if [ -n "$(INSTALLER_SIGN_IDENTITY)" ]; then \
@@ -386,6 +496,17 @@ install-macos: macos-bundle
 	@mkdir -p "$(HOME)/Library/Input Methods"
 	@rm -rf "$(HOME)/Library/Input Methods/Chime.app.new" "$(HOME)/Library/Input Methods/Chime.app.old"
 	@COPYFILE_DISABLE=1 /usr/bin/ditto --norsrc --noextattr "$(APP_BUNDLE)" "$(HOME)/Library/Input Methods/Chime.app.new"
+	@if [ -n "$(APP_SIGN_IDENTITY)" ]; then \
+		ENTS="macos/Resources/Chime.entitlements"; \
+		if [ -f "$(HOME)/Library/Input Methods/Chime.app.new/Contents/embedded.provisionprofile" ]; then \
+			ENTS="macos/Resources/Chime.icloud.entitlements"; \
+		fi; \
+		codesign --force --options runtime --timestamp --entitlements "$$ENTS" --sign "$(APP_SIGN_IDENTITY)" "$(HOME)/Library/Input Methods/Chime.app.new/Contents/MacOS/Chime"; \
+		codesign --force --options runtime --timestamp --entitlements "$$ENTS" --sign "$(APP_SIGN_IDENTITY)" "$(HOME)/Library/Input Methods/Chime.app.new"; \
+		codesign --verify --deep --strict --verbose=2 "$(HOME)/Library/Input Methods/Chime.app.new"; \
+	else \
+		codesign --force --deep --entitlements macos/Resources/Chime.entitlements --sign - "$(HOME)/Library/Input Methods/Chime.app.new"; \
+	fi
 	@if [ -d "$(HOME)/Library/Input Methods/Chime.app" ]; then mv "$(HOME)/Library/Input Methods/Chime.app" "$(HOME)/Library/Input Methods/Chime.app.old"; fi
 	@mv "$(HOME)/Library/Input Methods/Chime.app.new" "$(HOME)/Library/Input Methods/Chime.app"
 	@rm -rf "$(HOME)/Library/Input Methods/Chime.app.old"
@@ -393,7 +514,7 @@ install-macos: macos-bundle
 	@-pkill -x Chime 2>/dev/null || true
 	@sleep 0.4
 	@/usr/bin/open -g -a "$(HOME)/Library/Input Methods/Chime.app"
-	@echo "Installed and restarted Chime 拼音 v$(VERSION) at ~/Library/Input Methods/Chime.app"
+	@echo "Installed and restarted Chime v$(VERSION) (五笔 86 + 拼音, full release build) at ~/Library/Input Methods/Chime.app"
 
 ios-rust-ime:
 	@bash ios/Scripts/build_xcframework.sh ime

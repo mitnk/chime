@@ -12,7 +12,7 @@ use std::{path::Path, time::Instant};
 use chime_core::{ChimeConfig, ChimeEngine, KeyEvent};
 use chime_decoder::{DecodeContext, IncrementalDecodeCache, LatticeDecoder};
 use chime_lexicon::{CompiledDict, Lexicon, UserStore};
-use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
+use chime_phonetics::{FuzzyConfig, InputScheme};
 
 #[test]
 #[ignore = "benchmarks real dist/Chime.app resources for 2-fuzzy vs 8-fuzzy latency"]
@@ -75,13 +75,14 @@ fn bench_2_fuzzy_vs_8_fuzzy_latency() {
             let ctx = DecodeContext {
                 app_bundle_id: "com.apple.TextEdit",
                 left_context: "",
-                scheme: ShuangpinScheme::Full,
+                scheme: InputScheme::Full,
                 fuzzy,
                 pangu_spacing: true,
                 uppercase_triggers_english: true,
                 english_auto_correct: true,
                 now_epoch_secs: 1_700_000_000,
                 touch_hints: &[],
+                wubi_pin: true,
             };
             for len in 1..=q.len() {
                 let prefix = &q[..len];

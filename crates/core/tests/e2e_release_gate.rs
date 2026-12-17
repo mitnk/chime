@@ -19,7 +19,7 @@ use std::{
 
 use chime_core::{CandidateTheme, ChimeEngine, KeyEvent};
 use chime_decoder::MatchKind;
-use chime_phonetics::ShuangpinScheme;
+use chime_phonetics::InputScheme;
 
 fn resolve_bundle_resources() -> PathBuf {
     if let Ok(explicit) = std::env::var("CHIME_BUNDLE_RESOURCES_DIR") {
@@ -255,13 +255,13 @@ fn e2e_keyboard_functional_contracts() {
 
     // 4. Xiaohe Shuangpin smoke check (`ni hc` -> `你好`, `vs go` -> `中国`)
     let mut sp_cfg = engine.config().clone();
-    sp_cfg.scheme = ShuangpinScheme::Xiaohe;
+    sp_cfg.scheme = InputScheme::Xiaohe;
     engine.update_config(sp_cfg).unwrap();
     assert_eq!(type_and_wait_top1(&mut engine, sid, "nihc"), "你好");
     assert_eq!(type_and_wait_top1(&mut engine, sid, "vsgo"), "中国");
 
     let mut full_cfg = engine.config().clone();
-    full_cfg.scheme = ShuangpinScheme::Full;
+    full_cfg.scheme = InputScheme::Full;
     engine.update_config(full_cfg).unwrap();
 
     // 5. Online learning persistence across engine restart

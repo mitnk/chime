@@ -1,5 +1,6 @@
 //! Pure-Rust third-party dictionary importers:
-//! - Rime `.dict.yaml`
+//! - Rime `.dict.yaml` (Pinyin)
+//! - Rime Wubi `.dict.yaml` (`text\tcode\tweight`, imported into the reserved Wubi id range)
 //! - Tab-separated `.tsv`
 //! - Sogou `.scel` binary cell dictionary
 //! - Baidu `.bdict` binary dictionary
@@ -59,6 +60,93 @@ pub fn parse_tsv_dict(content: &str, lexicon: &mut Lexicon) -> ImportStats {
             continue;
         }
         import_tab_row(line, lexicon, &mut stats);
+    }
+    stats
+}
+
+/// Parses a Rime Wubi dictionary (`wubi86.dict.yaml`) into `lexicon` under the reserved Wubi
+/// `SyllableId` range (see [`chime_wubi`]).
+///
+/// Supported row shapes (columns after the header separator `...`):
+///
+/// ```text
+/// 是\tj\t1632303407\tjg     # text, code, weight, [stem]
+/// 中\tkhk\t2720000000
+/// ```
+///
+/// The authoritative table already contains level-1/2/3 short codes and full codes as
+/// independent rows, so no rule-based 五笔 derivation is performed here. Codes containing the
+/// `z` wildcard (reverse-lookup rows) and codes longer than four keys are skipped.
+///
+/// Scores are calibrated *per code bucket*: the highest-weight surface in a bucket gets the best
+/// `log_prob` and lower-weight surfaces decay logarithmically. This keeps Wubi's multi-candidate
+/// short-code buckets (`ji` -> `晃`, `及`, …) correctly ordered without importing the table's raw
+/// corpus frequencies, which span nine orders of magnitude.
+#[must_use]
+pub fn parse_wubi_rime_yaml(content: &str, lexicon: &mut Lexicon) -> ImportStats {
+    let mut stats = ImportStats::default();
+    let mut in_header = false;
+    // (code, surface, weight) in file order so equal scores stay stable.
+    let mut rows: Vec<(String, String, f32)> = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "---" {
+            in_header = true;
+            continue;
+        }
+        if in_header {
+            if line == "..." {
+                in_header = false;
+            }
+            continue;
+        }
+        stats.total_rows += 1;
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        let (Some(surface), Some(raw_code)) = (cols.first(), cols.get(1)) else {
+            stats.skipped_rows += 1;
+            continue;
+        };
+        if surface.is_empty() {
+            stats.skipped_rows += 1;
+            continue;
+        }
+        let Some(code) = chime_wubi::normalize_code(raw_code) else {
+            stats.skipped_rows += 1;
+            continue;
+        };
+        let weight = cols
+            .get(2)
+            .and_then(|w| w.parse::<f32>().ok())
+            .unwrap_or(1.0)
+            .max(1.0);
+        rows.push((code, (*surface).to_string(), weight));
+    }
+
+    let mut max_weight: HashMap<String, f32> = HashMap::new();
+    for (code, _, weight) in &rows {
+        let slot = max_weight.entry(code.clone()).or_insert(*weight);
+        if *weight > *slot {
+            *slot = *weight;
+        }
+    }
+
+    for (code, surface, weight) in rows {
+        let bucket_max = max_weight.get(&code).copied().unwrap_or(weight);
+        let local = (weight / bucket_max).ln().clamp(-9.0, 0.0);
+        let log_prob = -2.30 + 0.40 * local;
+        let Ok(ids) = chime_wubi::encode_code(&code) else {
+            stats.skipped_rows += 1;
+            continue;
+        };
+        if lexicon.insert_code_word(surface, &ids, log_prob, false) {
+            stats.imported_entries += 1;
+        } else {
+            stats.skipped_rows += 1;
+        }
     }
     stats
 }
@@ -423,5 +511,79 @@ sort: by_weight
         let stats = import_macos_text_replacements(&db_path, &mut lex).unwrap_or_default();
         assert_eq!(stats.imported_entries, 1);
         assert_eq!(lex.lookup_skeleton("dz")[0].surface, "北京市海淀区");
+    }
+
+    const WUBI_TEST_YAML: &str = "\
+# Rime dictionary: wubi86
+---
+name: wubi86
+sort: by_weight
+columns:
+  - text
+  - code
+  - weight
+...
+是\tj\t1632303407\tjg
+日\tjjjj\t2380000000
+晃\tji\t8675012
+及\teyi\t998000000
+中\tkhk\t2720000000
+中国\tkhlg\t1220000000
+#子\tb\t1477224451
+";
+
+    #[test]
+    #[allow(clippy::assert_is_empty)]
+    fn test_should_import_wubi_rime_yaml_into_reserved_id_range() {
+        let mut lex = Lexicon::new();
+        let stats = parse_wubi_rime_yaml(WUBI_TEST_YAML, &mut lex);
+        assert_eq!(stats.imported_entries, 6);
+        assert_eq!(stats.skipped_rows, 0);
+
+        let code = |s: &str| chime_wubi::encode_code(s).unwrap_or_default();
+        assert_eq!(lex.lookup_exact(&code("j"))[0].surface, "是");
+        assert_eq!(lex.lookup_exact(&code("jjjj"))[0].surface, "日");
+        assert_eq!(lex.lookup_exact(&code("ji"))[0].surface, "晃");
+        assert_eq!(lex.lookup_exact(&code("khk"))[0].surface, "中");
+        assert_eq!(lex.lookup_exact(&code("khlg"))[0].surface, "中国");
+
+        // Code keys must never leak into the Pinyin initial-skeleton index.
+        assert!(lex.lookup_skeleton("j").is_empty());
+        assert!(lex.lookup_skeleton("khlg").is_empty());
+        // Wubi short codes are registered as exact prefixes (useful for future prefix hints).
+        assert!(lex.has_longer_pinyin_prefix(&code("k")));
+    }
+
+    #[test]
+    fn test_wubi_shared_bucket_is_weight_ordered() {
+        let yaml = "\
+---
+...
+厘\tdjd\t100
+厝\tdjd\t900
+";
+        let mut lex = Lexicon::new();
+        let _ = parse_wubi_rime_yaml(yaml, &mut lex);
+        let entries = lex.lookup_exact(&chime_wubi::encode_code("djd").unwrap_or_default());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].surface, "厝");
+        assert_eq!(entries[1].surface, "厘");
+    }
+
+    #[test]
+    fn test_wubi_entries_survive_imedict_roundtrip() {
+        let mut lex = Lexicon::new();
+        let _ = parse_wubi_rime_yaml(WUBI_TEST_YAML, &mut lex);
+
+        let bytes = crate::CompiledDictBuilder::from_lexicon(&lex).build_bytes();
+        let dict = crate::CompiledDict::from_bytes(bytes).unwrap_or_else(|_| std::process::abort());
+        let mut mounted = Lexicon::new();
+        mounted.mount_compiled_dict(dict);
+
+        let code = |s: &str| chime_wubi::encode_code(s).unwrap_or_default();
+        assert_eq!(mounted.lookup_exact(&code("j"))[0].surface, "是");
+        assert_eq!(mounted.lookup_exact(&code("ji"))[0].surface, "晃");
+        assert_eq!(mounted.lookup_exact(&code("khlg"))[0].surface, "中国");
+        assert!(mounted.has_longer_pinyin_prefix(&code("kh")));
     }
 }

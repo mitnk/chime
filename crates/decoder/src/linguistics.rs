@@ -70,6 +70,8 @@ pub(crate) const fn combine_beam_kind(prev: MatchKind, next: MatchKind) -> Match
         MatchKind::Fuzzy
     } else if matches!(prev, MatchKind::Abbreviation) || matches!(next, MatchKind::Abbreviation) {
         MatchKind::Abbreviation
+    } else if matches!(prev, MatchKind::Shape) || matches!(next, MatchKind::Shape) {
+        MatchKind::Shape
     } else if matches!(prev, MatchKind::CodeSwitch) && matches!(next, MatchKind::CodeSwitch) {
         MatchKind::CodeSwitch
     } else {
@@ -84,6 +86,8 @@ pub(crate) const fn merge_match_kind(a: MatchKind, b: MatchKind) -> MatchKind {
         MatchKind::Fuzzy
     } else if matches!(a, MatchKind::Abbreviation) || matches!(b, MatchKind::Abbreviation) {
         MatchKind::Abbreviation
+    } else if matches!(a, MatchKind::Shape) || matches!(b, MatchKind::Shape) {
+        MatchKind::Shape
     } else {
         MatchKind::Exact
     }
@@ -159,6 +163,10 @@ pub(crate) fn matches_expected_clause_prefix(
     expected_clause: &str,
     ctx: &DecodeContext<'_>,
 ) -> bool {
+    // Expected clauses are matched by their Pinyin reading; Wubi codes carry no pronunciation.
+    let Some(pinyin_scheme) = ctx.scheme.pinyin() else {
+        return false;
+    };
     let clean_raw: String = lower_raw
         .bytes()
         .filter(u8::is_ascii_lowercase)
@@ -175,10 +183,10 @@ pub(crate) fn matches_expected_clause_prefix(
         return false;
     };
     let joined_py: String = py_spaced.split_whitespace().collect();
-    if ctx.scheme == ShuangpinScheme::Full && joined_py.starts_with(&clean_raw) {
+    if pinyin_scheme == ShuangpinScheme::Full && joined_py.starts_with(&clean_raw) {
         return true;
     }
-    let Some(typed_syls) = extract_greedy_syllables(lower_raw, ctx.scheme) else {
+    let Some(typed_syls) = extract_greedy_syllables(lower_raw, pinyin_scheme) else {
         return false;
     };
     if typed_syls.len() < 2 {

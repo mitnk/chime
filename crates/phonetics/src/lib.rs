@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod scheme;
 pub mod shuangpin;
 pub mod syllables;
 pub mod typo;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 pub use crate::{
+    scheme::{InputScheme, UnknownInputScheme},
     shuangpin::{ShuangpinScheme, expand_shuangpin_initial, expand_shuangpin_pair},
     syllables::{
         SyllableId, canonical_syllable, char_tone_mask, char_tone_mask_for_syllable,

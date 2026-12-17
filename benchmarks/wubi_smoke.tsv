@@ -1,0 +1,45 @@
+# Chime Wubi 86 smoke benchmark (codes taken from the authoritative rime-wubi table)
+# Columns: category	scheme	app_bundle_id	left_context	raw_keys	expected_top1
+# Run: chime bench benchmarks/wubi_smoke.tsv --dict dist/core-wubi.imedict
+wubi_L1	wubi86	com.apple.TextEdit		a	工
+wubi_L1	wubi86	com.apple.TextEdit		b	了
+wubi_L1	wubi86	com.apple.TextEdit		c	以
+wubi_L1	wubi86	com.apple.TextEdit		d	在
+wubi_L1	wubi86	com.apple.TextEdit		e	有
+wubi_L1	wubi86	com.apple.TextEdit		f	地
+wubi_L1	wubi86	com.apple.TextEdit		g	一
+wubi_L1	wubi86	com.apple.TextEdit		h	上
+wubi_L1	wubi86	com.apple.TextEdit		i	不
+wubi_L1	wubi86	com.apple.TextEdit		j	是
+wubi_L1	wubi86	com.apple.TextEdit		k	中
+wubi_L1	wubi86	com.apple.TextEdit		l	国
+wubi_L1	wubi86	com.apple.TextEdit		m	同
+wubi_L1	wubi86	com.apple.TextEdit		n	民
+wubi_L1	wubi86	com.apple.TextEdit		o	为
+wubi_L1	wubi86	com.apple.TextEdit		p	这
+wubi_L1	wubi86	com.apple.TextEdit		q	我
+wubi_L1	wubi86	com.apple.TextEdit		r	的
+wubi_L1	wubi86	com.apple.TextEdit		s	要
+wubi_L1	wubi86	com.apple.TextEdit		t	和
+wubi_L1	wubi86	com.apple.TextEdit		u	产
+wubi_L1	wubi86	com.apple.TextEdit		v	发
+wubi_L1	wubi86	com.apple.TextEdit		w	人
+wubi_L1	wubi86	com.apple.TextEdit		x	经
+wubi_L1	wubi86	com.apple.TextEdit		y	主
+wubi_L2	wubi86	com.apple.TextEdit		kh	中
+wubi_L2	wubi86	com.apple.TextEdit		fj	进
+wubi_L3	wubi86	com.apple.TextEdit		jgh	是
+wubi_full	wubi86	com.apple.TextEdit		khk	中
+wubi_full	wubi86	com.apple.TextEdit		khlg	中国
+wubi_full	wubi86	com.apple.TextEdit		jjjj	日
+wubi_full	wubi86	com.apple.TextEdit		gghg	五
+wubi_full	wubi86	com.apple.TextEdit		aaaa	工
+wubi_full	wubi86	com.apple.TextEdit		fqpv	远
+wubi_full	wubi86	com.apple.TextEdit		fjpk	进
+wubi_full	wubi86	com.apple.TextEdit		lpk	连
+wubi_full	wubi86	com.apple.TextEdit		qvfp	键
+wubi_pinyin_shape	wubi-pinyin	com.apple.TextEdit		ji	晃
+wubi_pinyin_shape	wubi-pinyin	com.apple.TextEdit		j	是
+wubi_pinyin_phrase	wubi-pinyin	com.apple.TextEdit		khlg	中国
+wubi_pinyin_fallback	wubi-pinyin	com.apple.TextEdit		nihao	你好
+wubi_pinyin_fallback	wubi-pinyin	com.apple.TextEdit		women	我们

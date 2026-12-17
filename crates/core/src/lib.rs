@@ -28,9 +28,9 @@ use std::{
 #[cfg(feature = "neural-mlx")]
 use chime_decoder::apply_anti_jitter_freeze_window;
 pub use chime_decoder::{Candidate, NeuralReranker};
-use chime_decoder::{DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind};
+use chime_decoder::{DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind, WubiPin};
 use chime_lexicon::{
-    CompiledDictBuilder, EnglishEditKind, Lexicon, TypingSample, UserStore,
+    CompiledDictBuilder, EnglishEditKind, HabitFamily, Lexicon, TypingSample, UserStore,
     import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml, parse_scel_bytes,
     parse_tsv_dict,
 };
@@ -41,7 +41,9 @@ use chime_neural::{AsyncRerankHandle, LoraMountSpec, Tier2Config};
 pub use chime_neural::{
     AsyncWakeCallback, VoiceLmRescueClient, VoiceLmRescueRequest, VoiceLmRescueResult,
 };
-use chime_phonetics::{ShuangpinScheme, char_tone_mask_for_syllable, format_segmented_preedit};
+use chime_phonetics::{
+    InputScheme, ShuangpinScheme, char_tone_mask_for_syllable, format_segmented_preedit,
+};
 pub use chime_phonetics::{TouchKeyAlt, TouchKeyHint};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -176,7 +178,7 @@ pub struct InstalledPackSummary {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatus {
     /// Active keyboard scheme name.
-    pub scheme: ShuangpinScheme,
+    pub scheme: InputScheme,
     /// Total indexed Pinyin reading groups across static + user layers.
     pub pinyin_keys: usize,
     /// Total word entries across static + user layers.
@@ -243,12 +245,15 @@ struct InputSession {
     tab_completion: Option<Candidate>,
     last_committed_word: String,
     typo_rollback_prev_idx: Option<usize>,
-    last_auto_committed: Option<(String, String)>,
+    last_auto_committed: Option<(String, String, HabitFamily)>,
     en_word_buffer: String,
     en_token_tainted: bool,
     en_last_autocorrect: Option<EnAutoCorrectUndo>,
     en_suppressed_words: Vec<String>,
     decode_cache: IncrementalDecodeCache,
+    /// Exact-code Wubi pin for the current `raw_buffer`, resolved once per `recompute_session`
+    /// and re-applied by [`InputSession::seal_wubi_pin`] after every later candidate rewrite.
+    wubi_pin: Option<WubiPin>,
     generation_id: u64,
     /// Timestamp of the previous keystroke recompute in the current composition (for burst-typing
     /// CPU throttling).
@@ -316,6 +321,7 @@ impl InputSession {
             en_prev_word: None,
             en_digit_buffer: String::new(),
             decode_cache: IncrementalDecodeCache::default(),
+            wubi_pin: None,
             generation_id: 0,
             #[cfg(feature = "neural-mlx")]
             last_recompute_at: None,
@@ -352,7 +358,25 @@ impl InputSession {
         !self.raw_buffer.is_empty() || !self.partial_prefix.is_empty()
     }
 
+    /// Wubi Pin Invariant: re-pins exact Wubi code-table hits to the front of `all_candidates`.
+    ///
+    /// Call after *every* write to `all_candidates` that can reorder or insert (Stage-2 rerank,
+    /// async results, live entities, emoji, `{的,地,得}` polish, Route-A merge) and before the list
+    /// becomes visible or committable. Idempotent and `O(|all_candidates|)`. A pin resolved for a
+    /// different buffer is dropped instead of applied.
+    fn seal_wubi_pin(&mut self) {
+        let Some(pin) = &self.wubi_pin else {
+            return;
+        };
+        if pin.code() != self.raw_buffer {
+            self.wubi_pin = None;
+            return;
+        }
+        pin.enforce(&mut self.all_candidates);
+    }
+
     fn clear_composing(&mut self) {
+        self.wubi_pin = None;
         self.partial_prefix.clear();
         self.full_sentence_keys.clear();
         self.raw_buffer.clear();
@@ -674,6 +698,19 @@ impl ChimeEngine {
         Ok(engine)
     }
 
+    /// Mounts an optional `wubi86.imedict` shipped inside the app bundle (self-built packages).
+    ///
+    /// Official releases keep the Wubi code table out of the artifact (it is LGPL); users can
+    /// always drop `wubi86.imedict` into `~/Library/Application Support/Chime/dicts/` instead.
+    fn mount_optional_bundled_wubi_dict(bundle_resources_dir: Option<&Path>, lex: &mut Lexicon) {
+        if let Some(wubi_path) = bundle_resources_dir
+            .map(|r| r.join("wubi86.imedict"))
+            .filter(|p| p.exists())
+        {
+            let _ = lex.mount_compiled_mmap(&wubi_path);
+        }
+    }
+
     /// Hot-reloads `config.toml`, mounted `.imedict` dictionaries, `.imepack` cartridges,
     /// `macOS` text replacements, and Stage-2 neural model + `Multi-LoRA` sidecar adapters!
     #[allow(clippy::too_many_lines)]
@@ -697,6 +734,7 @@ impl ChimeEngine {
         if let Some(core_path) = core_dict_path {
             let _ = lex.mount_compiled_mmap(&core_path);
         }
+        Self::mount_optional_bundled_wubi_dict(self.bundle_resources_dir.as_deref(), &mut lex);
         #[cfg(feature = "neural-mlx")]
         let mut lora_specs: Vec<LoraMountSpec> = Vec::new();
         self.installed_packs_count = 0;
@@ -1208,16 +1246,41 @@ impl ChimeEngine {
         }
     }
 
-    /// Handles `IMKInputController.commitComposition(_:)`: clears active preedit ONLY when
-    /// composing, preserving any post-commit `ghost_suggestion` (`⇥ 联想`) so `一路 Tab` works!
+    /// Handles `IMKInputController.commitComposition(_:)` / `deactivateServer(_:)`: when composing,
+    /// commits the literal typed input (e.g. `ssh`) as `committed_text` so switching input methods
+    /// keeps it, then clears the composition. When idle, clears nothing and preserves any
+    /// post-commit `ghost_suggestion` (`⇥ 联想`) so `一路 Tab` works!
     pub fn commit_composition_if_active(&mut self, session_id: u64) -> EngineResponse {
         let Some(idx) = self.touch_session(session_id) else {
             return EngineResponse::default();
         };
-        if self.sessions[idx].is_composing() {
-            self.sessions[idx].clear_composing();
+        if !self.sessions[idx].is_composing() {
+            return self.build_snapshot(idx, false, String::new());
         }
-        self.build_snapshot(idx, false, String::new())
+        let chinese_punctuation = self.config.chinese_punctuation;
+        let candidate_layout = self.config.candidate_layout;
+        let candidate_font_size = self.config.candidate_font_size;
+        let show_status_toast = self.config.show_status_toast;
+        let sess = &mut self.sessions[idx];
+        let mut raw_commit = std::mem::take(&mut sess.partial_prefix);
+        raw_commit.push_str(&std::mem::take(&mut sess.raw_buffer));
+        sess.clear_composing();
+        sess.ghost_suggestion = None;
+        if !raw_commit.is_empty() {
+            sess.record_emitted_text(&raw_commit);
+        }
+        let gen_id = sess.generation_id;
+        EngineResponse {
+            handled: true,
+            committed_text: raw_commit,
+            inline_english_mode: sess.inline_english_mode,
+            chinese_punctuation,
+            candidate_layout,
+            candidate_font_size,
+            show_status_toast,
+            generation_id: gen_id,
+            ..EngineResponse::default()
+        }
     }
 
     /// Synchronizes the session's sliding context window (`left_context`, up to 128 chars) with
@@ -1761,6 +1824,9 @@ impl ChimeEngine {
                     is_developer_app: is_dev,
                 },
             );
+            // Both freeze outcomes need this: the replace path carries the model's order, and
+            // the freeze path re-adds the reranked tail behind an already-sealed prefix.
+            sess.seal_wubi_pin();
             if res.session_id == session_id {
                 updated_for_target = true;
             }
@@ -1851,6 +1917,7 @@ impl ChimeEngine {
             }
             self.sessions[pos].all_candidates = final_cands;
             self.apply_emoji_suggestions(pos);
+            self.sessions[pos].seal_wubi_pin();
             if ra.session_id == session_id {
                 updated_for_target = true;
             }
@@ -1955,6 +2022,7 @@ impl ChimeEngine {
             english_auto_correct: self.config.english_auto_correct,
             now_epoch_secs,
             touch_hints: &touch_hints_clone,
+            wubi_pin: self.config.wubi_pin_shortcodes,
         };
 
         let guided_decoder =
@@ -1976,6 +2044,8 @@ impl ChimeEngine {
         self.sessions[idx].tab_completion =
             extract_tab_only_completion(&mut self.sessions[idx].all_candidates);
         self.apply_emoji_suggestions(idx);
+        // `polish_top_candidate_de_particles` and entity injection may `insert(0)`.
+        self.sessions[idx].seal_wubi_pin();
 
         Some(self.build_snapshot(idx, true, String::new()))
     }
@@ -2065,7 +2135,7 @@ impl ChimeEngine {
         if sess.raw_buffer.is_empty() {
             return 0;
         }
-        chime_decoder::valid_next_pinyin_keys(&sess.raw_buffer, self.config.scheme)
+        chime_decoder::valid_next_keys(&sess.raw_buffer, self.config.scheme)
     }
 
     /// Processes a single key event synchronously on the hot path.
@@ -2145,10 +2215,11 @@ impl ChimeEngine {
                     self.sessions[idx].left_context.pop();
                     self.sessions[idx].last_committed_char =
                         self.sessions[idx].left_context.chars().last();
-                    if let Some((prev_keys, prev_surf)) =
+                    if let Some((prev_keys, prev_surf, family)) =
                         self.sessions[idx].last_auto_committed.take()
                     {
-                        self.user_store.revert_commit(&prev_keys, &prev_surf);
+                        self.user_store
+                            .revert_commit(family, &prev_keys, &prev_surf);
                     }
                     self.sessions[idx].ghost_suggestion = None;
                     return EngineResponse {
@@ -2195,7 +2266,8 @@ impl ChimeEngine {
 
         // Microsoft Shuangpin uses `;` as the `ing` final key when already composing or after an
         // initial!
-        let is_ms_ing_semicolon = self.config.scheme == ShuangpinScheme::Microsoft
+        let is_ms_ing_semicolon = self.config.scheme.shuangpin()
+            == Some(ShuangpinScheme::Microsoft)
             && ch == b';'
             && !self.sessions[idx].raw_buffer.is_empty();
 
@@ -2411,11 +2483,19 @@ impl ChimeEngine {
             .map(|(_, c)| c.text.clone());
 
         if !normalized_reading.is_empty() && !chosen.text.is_empty() {
-            self.user_store
-                .demote_or_purge_misrecognition(&normalized_reading, &chosen.text);
+            let family = chosen.kind.habit_family();
+            self.user_store.demote_or_purge_misrecognition(
+                family,
+                &normalized_reading,
+                &chosen.text,
+            );
             if let Some(alt) = replacement_hint {
-                self.user_store
-                    .record_negative_feedback(&normalized_reading, &chosen.text, &alt);
+                self.user_store.record_negative_feedback(
+                    family,
+                    &normalized_reading,
+                    &chosen.text,
+                    &alt,
+                );
             }
             self.sessions[idx].decode_cache.clear();
         }
@@ -2445,11 +2525,14 @@ impl ChimeEngine {
         self.recompute_session(idx, now_epoch_secs)
     }
 
-    fn first_syllable_hint(raw_buffer: &str, scheme: ShuangpinScheme) -> String {
+    fn first_syllable_hint(raw_buffer: &str, scheme: InputScheme) -> String {
         if raw_buffer.is_empty() {
             return String::new();
         }
-        let seg = format_segmented_preedit(raw_buffer, scheme);
+        let Some(pinyin) = scheme.pinyin() else {
+            return String::new();
+        };
+        let seg = format_segmented_preedit(raw_buffer, pinyin);
         seg.split([' ', '\''])
             .next()
             .unwrap_or_default()
@@ -2486,6 +2569,7 @@ impl ChimeEngine {
             english_auto_correct: self.config.english_auto_correct,
             now_epoch_secs: 0,
             touch_hints: &[],
+            wubi_pin: self.config.wubi_pin_shortcodes,
         };
         self.decoder
             .decode(raw_input, &self.lexicon, &self.user_store, &ctx)
@@ -2668,7 +2752,7 @@ impl ChimeEngine {
         if self.config.semicolon_apostrophe_select && !grid {
             let page_start = (self.sessions[idx].selected_global_idx / page_size) * page_size;
             if ch == b';'
-                && self.config.scheme != ShuangpinScheme::Microsoft
+                && self.config.scheme.shuangpin() != Some(ShuangpinScheme::Microsoft)
                 && page_size >= 2
                 && page_start + 1 < total
             {
@@ -2865,6 +2949,7 @@ impl ChimeEngine {
     #[allow(clippy::too_many_lines)]
     fn recompute_session(&mut self, idx: usize, now_epoch_secs: u64) -> EngineResponse {
         self.sessions[idx].generation_id = self.sessions[idx].generation_id.saturating_add(1);
+        self.sessions[idx].wubi_pin = None;
         self.sessions[idx].selected_global_idx = 0;
         self.sessions[idx].grid_expanded = false;
         self.sessions[idx].ghost_suggestion = None;
@@ -2898,6 +2983,7 @@ impl ChimeEngine {
             english_auto_correct: self.config.english_auto_correct,
             now_epoch_secs,
             touch_hints: &touch_hints_clone,
+            wubi_pin: self.config.wubi_pin_shortcodes,
         };
         #[cfg(feature = "neural-mlx")]
         let mut cands = self.decoder.decode_incremental(
@@ -2970,6 +3056,11 @@ impl ChimeEngine {
             }
         }
         self.sessions[idx].all_candidates = cands;
+        self.sessions[idx].wubi_pin = if self.config.wubi_pin_shortcodes {
+            WubiPin::resolve(&raw_clone, &self.lexicon, self.config.scheme)
+        } else {
+            None
+        };
         self.inject_live_entity_stage1_matches(idx, &raw_clone);
         // Sacred Bar Exactness Invariant: extract ALL `MatchKind::Completion` candidates out of
         // `all_candidates` into `tab_completion` so Space / `1..9` / mouse selection NEVER commit
@@ -2977,6 +3068,7 @@ impl ChimeEngine {
         self.sessions[idx].tab_completion =
             extract_tab_only_completion(&mut self.sessions[idx].all_candidates);
         self.apply_emoji_suggestions(idx);
+        self.sessions[idx].seal_wubi_pin();
 
         self.build_snapshot(idx, true, String::new())
     }
@@ -3140,6 +3232,10 @@ impl ChimeEngine {
                             &displayed,
                             ra.candidates,
                         );
+                        // Route A never dispatches for Wubi (`dispatch_route_a`), so this is a
+                        // backstop.
+                        debug_assert!(self.sessions[idx].wubi_pin.is_none());
+                        self.sessions[idx].seal_wubi_pin();
                     } else {
                         self.counters.inc_commit_route_a_timeout();
                     }
@@ -3174,8 +3270,13 @@ impl ChimeEngine {
         if consume > 0 && consume < self.sessions[idx].raw_buffer.len() {
             let prefix_keys = self.sessions[idx].raw_buffer[..consume].to_ascii_lowercase();
             let app_id = self.sessions[idx].app_bundle_id.clone();
-            self.user_store
-                .record_commit(&prefix_keys, &chosen.text, &app_id, now_epoch_secs);
+            self.user_store.record_commit(
+                chosen.kind.habit_family(),
+                &prefix_keys,
+                &chosen.text,
+                &app_id,
+                now_epoch_secs,
+            );
             self.sessions[idx].user_touched_candidates = true;
             self.sessions[idx].partial_prefix.push_str(&chosen.text);
             self.sessions[idx].raw_buffer.drain(..consume);
@@ -3234,7 +3335,7 @@ impl ChimeEngine {
         };
         let auto_commit_override = if !is_ephemeral_dt
             && top_rejected_pair.is_none()
-            && let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
+            && let Some((prev_reading, prev_word, _)) = &self.sessions[idx].last_auto_committed
             && *prev_reading == full_keys
             && *prev_word != final_text
         {
@@ -3263,25 +3364,26 @@ impl ChimeEngine {
         let left_ctx_snapshot = self.sessions[idx].left_context.clone();
         let record_training = self.config.record_training_samples;
         let record_timeline = record_training || self.config.voice.debug_mode;
+        let family = chosen.kind.habit_family();
 
         // Batch all per-commit SQLite WAL writes into a single atomic transaction (`clade:RFC-64`
-        // M4.5).
+        // M4.5). Picking a non-#1 candidate never records negative feedback against the skipped
+        // word (prime5 Stage 2b): positive habits are learned in the candidate's own scheme family.
         self.user_store.with_batch_transaction(|store| {
             if !is_ephemeral_dt {
-                if let Some(ref rejected) = top_rejected_pair {
-                    store.record_negative_feedback(&tail_reading, rejected, &chosen.text);
-                } else if let Some(ref prev_word_rej) = auto_commit_override {
-                    store.record_negative_feedback(&full_keys, prev_word_rej, &final_text);
-                }
-                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_commit(family, learn_key, &final_text, &app_id, now_epoch_secs);
             }
 
             if let Some(ref wrong_span) = voice_repair_span {
                 if let Some(ref wrong_reading) = voice_repair_wrong_reading {
-                    store.demote_or_purge_misrecognition(wrong_reading, wrong_span);
+                    store.demote_or_purge_misrecognition(
+                        HabitFamily::Pinyin,
+                        wrong_reading,
+                        wrong_span,
+                    );
                 }
-                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_commit(family, learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_commit(family, learn_key, &final_text, &app_id, now_epoch_secs);
                 store.record_timeline_event(
                     now_ms,
                     "keyboard_repair",
@@ -3325,7 +3427,7 @@ impl ChimeEngine {
             &final_text,
             self.config.pangu_spacing,
         );
-        self.sessions[idx].last_auto_committed = Some((learn_key.clone(), final_text));
+        self.sessions[idx].last_auto_committed = Some((learn_key.clone(), final_text, family));
         self.sessions[idx].record_emitted_text(&spaced_output);
         let rolling_app = self.sessions[idx].app_bundle_id.clone();
         self.record_app_rolling_context(&rolling_app, &spaced_output);
@@ -3499,10 +3601,12 @@ impl ChimeEngine {
         }
         // 2. Persistent SQLite personal entities (`user_store`).
         if raw_clean.len() >= 4 {
-            for item in self
-                .user_store
-                .matching_personal_entities(&raw_clean, now_epoch_secs, 32)
-            {
+            for item in self.user_store.matching_personal_entities(
+                HabitFamily::Pinyin,
+                &raw_clean,
+                now_epoch_secs,
+                32,
+            ) {
                 if !out.iter().any(|(_, s, _)| s == &item.1) {
                     out.push(item);
                 }
@@ -3614,7 +3718,10 @@ impl ChimeEngine {
         };
         let highlighted_index = sel.saturating_sub(page_start);
 
-        let segmented_raw = format_segmented_preedit(&sess.raw_buffer, self.config.scheme);
+        let segmented_raw = match self.config.scheme.pinyin() {
+            Some(scheme) => format_segmented_preedit(&sess.raw_buffer, scheme),
+            None => sess.raw_buffer.clone(),
+        };
         let preedit_text = if sess.partial_prefix.is_empty() {
             segmented_raw
         } else if segmented_raw.is_empty() {
@@ -3944,8 +4051,13 @@ impl ChimeEngine {
             return;
         };
         let app_id = self.sessions[idx].app_bundle_id.clone();
-        self.user_store
-            .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
+        self.user_store.record_commit(
+            HabitFamily::Pinyin,
+            &reading,
+            trimmed,
+            &app_id,
+            now_epoch_secs,
+        );
         self.user_store.record_timeline_event(
             now_epoch_secs.saturating_mul(1000),
             "keyboard_en",
@@ -3962,15 +4074,32 @@ impl ChimeEngine {
             && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, trimmed)
         {
             if let Some(wrong_reading) = voice_bridge::derive_entity_reading(&wrong_span) {
-                self.user_store
-                    .demote_or_purge_misrecognition(&wrong_reading, &wrong_span);
+                self.user_store.demote_or_purge_misrecognition(
+                    HabitFamily::Pinyin,
+                    &wrong_reading,
+                    &wrong_span,
+                );
             }
-            self.user_store
-                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
-            self.user_store
-                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
-            self.user_store
-                .record_negative_feedback(&reading, &wrong_span, trimmed);
+            self.user_store.record_commit(
+                HabitFamily::Pinyin,
+                &reading,
+                trimmed,
+                &app_id,
+                now_epoch_secs,
+            );
+            self.user_store.record_commit(
+                HabitFamily::Pinyin,
+                &reading,
+                trimmed,
+                &app_id,
+                now_epoch_secs,
+            );
+            self.user_store.record_negative_feedback(
+                HabitFamily::Pinyin,
+                &reading,
+                &wrong_span,
+                trimmed,
+            );
             let _ = self.user_store.upsert_personal_confusion(
                 &wrong_span,
                 trimmed,

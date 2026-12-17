@@ -20,7 +20,7 @@ use chime_core::{ChimeConfig, ChimeEngine, KeyEvent, TuningConfig};
 use chime_decoder::{Candidate, DecodeContext, LatticeDecoder, MatchKind};
 use chime_lexicon::{Lexicon, TypingSample, UserStore};
 use chime_neural::{AsyncRerankHandle, LoraMountSpec, SafetensorsReranker, Tier2Config};
-use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
+use chime_phonetics::{FuzzyConfig, InputScheme, ShuangpinScheme};
 
 /// Per-case attribution record (`RFC-64` M0.2).
 #[derive(Debug, Clone)]
@@ -368,13 +368,14 @@ pub fn run_personal_replay(
             let stage1_ctx = DecodeContext {
                 left_context: left_ctx,
                 app_bundle_id: app,
-                scheme: ShuangpinScheme::Full,
+                scheme: InputScheme::Full,
                 fuzzy: fuzzy_cfg,
                 pangu_spacing: true,
                 uppercase_triggers_english: true,
                 english_auto_correct: true,
                 now_epoch_secs: *ts,
                 touch_hints: &[],
+                wubi_pin: true,
             };
             let stage1 = decoder.decode(keys, base_lex, &user_store, &stage1_ctx);
             let stage1_full: Vec<&Candidate> = stage1
@@ -461,7 +462,13 @@ pub fn run_personal_replay(
                         let lex_rel = s1_map.get(nc.text.as_str()).copied().unwrap_or(-6.0);
                         let is_ncs = u8::from(!has_left && nc.text.chars().count() <= 2);
                         let habit = if nc.is_exact {
-                            user_store.score_boost(keys, &nc.text, app, *ts)
+                            user_store.score_boost(
+                                chime_lexicon::HabitFamily::Pinyin,
+                                keys,
+                                &nc.text,
+                                app,
+                                *ts,
+                            )
                         } else {
                             0.0
                         };
@@ -485,6 +492,7 @@ pub fn run_personal_replay(
             }
         }
         user_store.record_commit(
+            chime_lexicon::HabitFamily::Pinyin,
             &sample.raw_keys,
             &sample.committed_surface,
             &sample.app_bundle_id,
@@ -535,13 +543,14 @@ pub fn run_personal_replay(
         let stage1_ctx = DecodeContext {
             left_context: left_ctx,
             app_bundle_id: app,
-            scheme: ShuangpinScheme::Full,
+            scheme: InputScheme::Full,
             fuzzy: fuzzy_cfg,
             pangu_spacing: true,
             uppercase_triggers_english: true,
             english_auto_correct: true,
             now_epoch_secs: *ts,
             touch_hints: &[],
+            wubi_pin: true,
         };
         let stage1 = decoder.decode(keys, base_lex, &user_store, &stage1_ctx);
         let stage1_full: Vec<&Candidate> = stage1
@@ -593,7 +602,12 @@ pub fn run_personal_replay(
                 let is_dev_app = UserStore::is_developer_app(app);
                 let mut dyn_raw = base_lex.matching_route_a_domain_hints(keys, is_dev_app, 10);
                 if keys.len() >= 4 {
-                    for item in user_store.matching_personal_entities(keys, *ts, 32) {
+                    for item in user_store.matching_personal_entities(
+                        chime_lexicon::HabitFamily::Pinyin,
+                        keys,
+                        *ts,
+                        32,
+                    ) {
                         if !dyn_raw.iter().any(|(_, s, _)| s == &item.1) {
                             dyn_raw.push(item);
                         }
@@ -660,7 +674,13 @@ pub fn run_personal_replay(
                                 .copied()
                                 .unwrap_or(-6.0);
                             let habit = if nc.is_exact {
-                                user_store.score_boost(keys, &nc.text, app, *ts)
+                                user_store.score_boost(
+                                    chime_lexicon::HabitFamily::Pinyin,
+                                    keys,
+                                    &nc.text,
+                                    app,
+                                    *ts,
+                                )
                             } else {
                                 0.0
                             };
@@ -683,8 +703,13 @@ pub fn run_personal_replay(
                             )
                         } else {
                             let habit_bonus = if nc.is_exact && nc.text.chars().count() >= 2 {
-                                (user_store.score_boost(keys, &nc.text, app, *ts)
-                                    * merge_cfg.habit_scale)
+                                (user_store.score_boost(
+                                    chime_lexicon::HabitFamily::Pinyin,
+                                    keys,
+                                    &nc.text,
+                                    app,
+                                    *ts,
+                                ) * merge_cfg.habit_scale)
                                     .clamp(merge_cfg.habit_min_clamp, merge_cfg.habit_max_clamp)
                             } else {
                                 0.0
@@ -752,7 +777,7 @@ pub fn run_personal_replay(
         }
 
         // Now record ground truth into online UserStore for subsequent future predictions
-        user_store.record_commit(keys, expected, app, *ts);
+        user_store.record_commit(chime_lexicon::HabitFamily::Pinyin, keys, expected, app, *ts);
         if let Some(prev) = prev_surface.as_deref() {
             user_store.record_bigram(prev, expected, *ts);
         }

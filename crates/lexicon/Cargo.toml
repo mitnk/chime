@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 cedarwood = { workspace = true }
 chime-phonetics = { workspace = true }
+chime-wubi = { workspace = true }
 encoding_rs = { workspace = true }
 memmap2 = { workspace = true }
 pinyin = { workspace = true }

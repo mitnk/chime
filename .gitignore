@@ -16,3 +16,5 @@ personal-*
 /ios/Chime.xcodeproj
 /ios/Resources/core.imedict
 /ios/Resources/mlx.metallib
+/ios/vendor/mlx-sys/mlx.metallib
+docs/rebase-reports.md

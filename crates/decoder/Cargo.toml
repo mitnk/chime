@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 chime-lexicon = { workspace = true }
 chime-phonetics = { workspace = true }
+chime-wubi = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }
 

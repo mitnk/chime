@@ -20,3 +20,14 @@ Compiled base dictionary builds (`core.imedict`) incorporate open, permissively 
 4. Qwen/Qwen3-0.6B-Base language model weights & vocabulary (Apache License 2.0)
    https://huggingface.co/Qwen/Qwen3-0.6B-Base
    Copyright (c) Alibaba Cloud Qwen Team
+
+Wubi branch: compiled Wubi 86 code table builds (`wubi86.imedict`) incorporate:
+
+5. rime/rime-wubi `wubi86.dict.yaml` (GNU LGPL-3.0)
+   https://github.com/rime/rime-wubi
+   Copyright (c) 王永民 / Wang Yongmin, Gong Chen, Yu Yuwei, Chen Xing, and contributors
+   Vendored verbatim as `data/wubi86/wubi86.dict.yaml`; see `data/wubi86/LICENSE`,
+   `data/wubi86/NOTICE.md`, and `data/wubi86/AUTHORS`.
+   The corresponding source is shipped with every Wubi-branch release and app bundle under
+   `Contents/Resources/Licenses/wubi86.dict.yaml`, together with the MIT, Apache-2.0 and
+   LGPL-3.0 license texts.

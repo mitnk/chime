@@ -33,13 +33,13 @@ pub use crate::{
     },
     importers::{
         ImportStats, import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml,
-        parse_scel_bytes, parse_tsv_dict,
+        parse_scel_bytes, parse_tsv_dict, parse_wubi_rime_yaml,
     },
     user_store::{
         ConsolidatedEntity, ENTITY_CONSOLIDATION_INTERVAL_SECS, ENTITY_CONSOLIDATION_VERSION,
-        EntityConsolidationReport, TypingSample, UserHabit, UserStore, UserSyncAppAffinity,
-        UserSyncBigram, UserSyncHabit, UserSyncImportReport, UserSyncNegativeFeedback,
-        UserSyncSnapshot,
+        EntityConsolidationReport, HabitFamily, TypingSample, UserHabit, UserStore,
+        UserSyncAppAffinity, UserSyncBigram, UserSyncHabit, UserSyncImportReport,
+        UserSyncNegativeFeedback, UserSyncSnapshot,
     },
 };
 
@@ -297,6 +297,41 @@ impl Lexicon {
                 .insert(SmallVec::from_slice(&ids[..prefix_len]));
         }
         let bucket = self.exact_map.entry(ids).or_default();
+        Self::upsert_sorted(bucket, &entry);
+        true
+    }
+
+    /// Inserts a non-Pinyin *code-table* word (`surface` + pre-encoded code ids) into the exact
+    /// index only.
+    ///
+    /// Used by shape-based schemes (Wubi) where the dictionary key is a sequence of key labels
+    /// (`1..=4` [`SyllableId`]s from the reserved Wubi range) rather than Pinyin syllables.
+    ///
+    /// Unlike [`Self::insert_pinyin_word`] this deliberately **never** touches `skeleton_map`:
+    /// a code such as `[J, I]` must not be interpreted as a Pinyin initial skeleton later.
+    ///
+    /// Returns `false` when `code` is empty or longer than [`SmallVec`]'s inline capacity.
+    pub fn insert_code_word(
+        &mut self,
+        surface: impl Into<String>,
+        code: &[SyllableId],
+        log_prob: f32,
+        is_tech_term: bool,
+    ) -> bool {
+        if code.is_empty() || code.len() > 4 {
+            return false;
+        }
+        let key = SmallVec::from_slice(code);
+        let entry = WordEntry {
+            surface: surface.into(),
+            log_prob,
+            is_tech_term,
+        };
+        for prefix_len in 1..key.len() {
+            self.exact_prefixes
+                .insert(SmallVec::from_slice(&key[..prefix_len]));
+        }
+        let bucket = self.exact_map.entry(key).or_default();
         Self::upsert_sorted(bucket, &entry);
         true
     }
