@@ -51,106 +51,21 @@ public final class ChimeInputController: IMKInputController {
     }
 
     override public func menu() -> NSMenu! {
-        let key = ObjectIdentifier(self)
-        let (cfg, isEng, pendingUpdate): (ChimeConfigDTO, Bool, ChimeReleaseManifest?) = MainActor.assumeIsolated {
-            (
-                ChimeEngineBridge.shared.getConfig() ?? .default,
-                ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key),
-                ChimeUpdateManager.shared.availableAppUpdate
-            )
-        }
+        Self.makeMenu(target: self)
+    }
 
+    /// Only 偏好设置… is exposed; every other switch lives in the Settings window.
+    /// InputMethodKit shows this menu inside host apps, so no Command key equivalents.
+    static func makeMenu(target: AnyObject) -> NSMenu {
         let menu = NSMenu(title: "Chime")
 
-        let modeTitle = isEng ? "切换至中文输入模式 (中)   ⇧" : "切换至英文输入模式 (英)   ⇧"
-        let modeItem = NSMenuItem(
-            title: modeTitle,
-            action: #selector(toggleEnglishMode(_:)),
-            keyEquivalent: ""
-        )
-        modeItem.target = self
-        menu.addItem(modeItem)
-
-        let punctTitle = cfg.chinese_punctuation
-            ? "切换至英文半角标点 (.,)   ⌃."
-            : "切换至中文全角标点 (。，)   ⌃."
-        let punctItem = NSMenuItem(
-            title: punctTitle,
-            action: #selector(togglePunctuationMode(_:)),
-            keyEquivalent: ""
-        )
-        punctItem.target = self
-        menu.addItem(punctItem)
-
-        let panguItem = NSMenuItem(
-            title: "中英文与数字前后自动插入空格",
-            action: #selector(togglePanguSpacingMode(_:)),
-            keyEquivalent: ""
-        )
-        panguItem.state = cfg.pangu_spacing ? .on : .off
-        panguItem.target = self
-        menu.addItem(panguItem)
-
-        let autoCorrectItem = NSMenuItem(
-            title: "英文拼写自动纠错（退格键 ⌫ 一键撤回）",
-            action: #selector(toggleEnglishAutoCorrectMode(_:)),
-            keyEquivalent: ""
-        )
-        autoCorrectItem.state = cfg.english_auto_correct ? .on : .off
-        autoCorrectItem.target = self
-        menu.addItem(autoCorrectItem)
-
-        let lastVoice = MainActor.assumeIsolated { ChimeVoiceController.shared.lastCompletedTranscript }
-        if !lastVoice.isEmpty {
-            let copyVoiceItem = NSMenuItem(
-                title: "复制上次语音转写（\(lastVoice.count) 字）",
-                action: #selector(copyLastVoiceTranscript(_:)),
-                keyEquivalent: ""
-            )
-            copyVoiceItem.target = self
-            menu.addItem(copyVoiceItem)
-        }
-
-        menu.addItem(NSMenuItem.separator())
-
-        // InputMethodKit exposes this menu in other apps; ⌘, belongs to the host.
         let prefsItem = NSMenuItem(
             title: "偏好设置…",
-            action: #selector(openPreferences(_:)),
+            action: #selector(ChimeInputController.openPreferences(_:)),
             keyEquivalent: ""
         )
-        prefsItem.target = self
+        prefsItem.target = target
         menu.addItem(prefsItem)
-
-        let updateTitle = if let upd = pendingUpdate {
-            "发现新版本 v\(upd.version) — 立即升级…"
-        } else {
-            "检查更新…"
-        }
-        let updateItem = NSMenuItem(
-            title: updateTitle,
-            action: #selector(checkForUpdates(_:)),
-            keyEquivalent: ""
-        )
-        updateItem.target = self
-        menu.addItem(updateItem)
-
-        let importItem = NSMenuItem(
-            title: "导入词库或个人模型包 (.scel / .dict.yaml / .imepack)…",
-            action: #selector(importDictionaryOrPack(_:)),
-            keyEquivalent: ""
-        )
-        importItem.target = self
-        menu.addItem(importItem)
-
-        // Never bind a Command key equivalent on the IMK menu; ⌘R belongs to host apps.
-        let reloadItem = NSMenuItem(
-            title: "热重载配置与模型",
-            action: #selector(reloadEngineAssets(_:)),
-            keyEquivalent: ""
-        )
-        reloadItem.target = self
-        menu.addItem(reloadItem)
 
         return menu
     }

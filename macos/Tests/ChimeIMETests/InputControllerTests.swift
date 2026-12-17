@@ -7,6 +7,15 @@ import XCTest
 
 final class InputControllerTests: XCTestCase {
     @MainActor
+    func testMenuOnlyContainsPreferences() {
+        let target = NSObject()
+        let menu = ChimeInputController.makeMenu(target: target)
+        XCTAssertEqual(menu.items.map(\.title), ["偏好设置…"])
+        XCTAssertEqual(menu.items.first?.keyEquivalent, "")
+        XCTAssertTrue(menu.items.first?.target === target)
+    }
+
+    @MainActor
     func testShiftFlagsChangedDoesNotReadCharacters() throws {
         let client = StubTextInput()
         // A real IMK proxy is only required when the framework creates the controller.
