@@ -381,7 +381,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         candidate_font_size: 15,
         candidate_layout: "horizontal",
         candidate_theme: "system",
-        auto_check_updates: true,
+        auto_check_updates: false,
         network_proxy: "",
         date_time_shortcuts: true,
         emoji_suggestions: true,
@@ -485,7 +485,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.candidate_font_size = try c.decodeIfPresent(Int.self, forKey: .candidate_font_size) ?? 15
         self.candidate_layout = try c.decodeIfPresent(String.self, forKey: .candidate_layout) ?? "horizontal"
         self.candidate_theme = try c.decodeIfPresent(String.self, forKey: .candidate_theme) ?? "system"
-        self.auto_check_updates = try c.decodeIfPresent(Bool.self, forKey: .auto_check_updates) ?? true
+        self.auto_check_updates = try c.decodeIfPresent(Bool.self, forKey: .auto_check_updates) ?? false
         self.network_proxy = try c.decodeIfPresent(String.self, forKey: .network_proxy) ?? ""
         self.date_time_shortcuts = try c.decodeIfPresent(Bool.self, forKey: .date_time_shortcuts) ?? true
         self.emoji_suggestions = try c.decodeIfPresent(Bool.self, forKey: .emoji_suggestions) ?? true

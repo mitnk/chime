@@ -224,8 +224,8 @@ pub struct ChimeConfig {
     #[serde(default)]
     pub candidate_theme: CandidateTheme,
     /// Automatically check static `releases-manifest.json` once every 24h for app/pack updates
-    /// (read-only HTTPS GET, zero telemetry or device identifiers).
-    #[serde(default = "default_true")]
+    /// (read-only HTTPS GET, zero telemetry or device identifiers). Off by default; opt-in only.
+    #[serde(default)]
     pub auto_check_updates: bool,
     /// Optional HTTP/HTTPS/SOCKS5 proxy URL for update checks and model/pack downloads (e.g.
     /// `http://127.0.0.1:7890` or `socks5://127.0.0.1:7890`; empty inherits macOS system proxy,
@@ -318,7 +318,7 @@ impl Default for ChimeConfig {
             candidate_font_size: 15,
             candidate_layout: CandidateLayout::Horizontal,
             candidate_theme: CandidateTheme::System,
-            auto_check_updates: true,
+            auto_check_updates: false,
             network_proxy: String::new(),
             date_time_shortcuts: true,
             emoji_suggestions: true,

@@ -264,7 +264,7 @@ public final class ChimeUpdateManager: ObservableObject {
     /// the `.imepack` cartridge tab so version badges populate cleanly).
     public func ensureManifestLoadedQuietly() {
         guard latestManifest == nil, !isChecking else { return }
-        let autoEnabled = ChimeEngineBridge.shared.getConfig()?.auto_check_updates ?? true
+        let autoEnabled = ChimeEngineBridge.shared.getConfig()?.auto_check_updates ?? false
         guard autoEnabled else { return }
         Task { @MainActor in
             await refreshManifest(userInitiated: false)

@@ -227,7 +227,7 @@ struct ChimeSettingsView: View {
                         .disabled(updater.isChecking || updater.isUpdatingApp)
                     }
                 }
-                Toggle("自动检查更新（每 24 小时仅只读拉取静态版本号，零设备指纹与按键上传）", isOn: $config.auto_check_updates)
+                Toggle("自动检查更新（默认关闭；开启后每 24 小时仅只读拉取静态版本号，零设备指纹与按键上传）", isOn: $config.auto_check_updates)
                 TextField(
                     "下载与更新代理（可选）",
                     text: $config.network_proxy,

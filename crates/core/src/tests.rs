@@ -417,7 +417,7 @@ fn test_should_support_sogou_doubao_usability_settings_pangu_numbers_shift_and_p
     assert!(engine.status().learned_habits > 0);
     engine.clear_user_habits();
     assert_eq!(engine.status().learned_habits, 0);
-    assert!(engine.config().auto_check_updates);
+    assert!(!engine.config().auto_check_updates);
 }
 
 #[test]
